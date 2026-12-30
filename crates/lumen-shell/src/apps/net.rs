@@ -362,7 +362,133 @@ pub fn apply_static(name: &str, ip: &str, mask: &str, gw: &str, dns: &str) -> (b
     )
 }
 
-pub fn wifi_scan(name: &str) -> Result<Vec<WifiNet>, String> {
+/// Сеть из вывода `iw dev <if> scan`.
+#[derive(Clone)]
+struct WifiBss {
+    /// SSID для показа (декодированный UTF-8, по возможности).
+    ssid: String,
+    /// Настоящие байты SSID (после декодирования `\xNN`).
+    ssid_bytes: Vec<u8>,
+    bssid: String,
+    freq: u32,
+    signal: i32,
+    secured: bool,
+    /// RSN: есть WPA2-PSK (PSK/PSK-SHA256).
+    has_psk: bool,
+    /// RSN: есть WPA3-SAE.
+    has_sae: bool,
+    pmf_capable: bool,
+    pmf_required: bool,
+}
+
+/// Декодирует SSID из вывода `iw scan`: iw печатает непечатаемые и не-ASCII
+/// байты (например, кириллицу) как `\xNN`, а обратный слэш — как `\\`.
+fn decode_iw_ssid(s: &str) -> Vec<u8> {
+    fn hex(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            if b[i + 1] == b'\\' {
+                out.push(b'\\');
+                i += 2;
+                continue;
+            }
+            if (b[i + 1] == b'x' || b[i + 1] == b'X') && i + 3 < b.len() {
+                if let (Some(h), Some(l)) = (hex(b[i + 2]), hex(b[i + 3])) {
+                    out.push((h << 4) | l);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn parse_iw_scan(text: &str) -> Vec<WifiBss> {
+    let mut nets: Vec<WifiBss> = Vec::new();
+    let mut cur: Option<WifiBss> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("BSS ") {
+            if let Some(n) = cur.take() {
+                if !n.ssid_bytes.is_empty() {
+                    nets.push(n);
+                }
+            }
+            let bssid = t[4..]
+                .split(|c: char| c == '(' || c == ' ')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            cur = Some(WifiBss {
+                ssid: String::new(),
+                ssid_bytes: Vec::new(),
+                bssid,
+                freq: 0,
+                signal: -100,
+                secured: false,
+                has_psk: false,
+                has_sae: false,
+                pmf_capable: false,
+                pmf_required: false,
+            });
+        } else if let Some(n) = cur.as_mut() {
+            if let Some(rest) = line.trim_start().strip_prefix("SSID:") {
+                let raw = rest.trim_end_matches('\r');
+                let val = raw.strip_prefix(' ').unwrap_or(raw);
+                let bytes = decode_iw_ssid(val);
+                n.ssid = String::from_utf8_lossy(&bytes).to_string();
+                n.ssid_bytes = bytes;
+            } else if let Some(rest) = t.strip_prefix("freq:") {
+                let num = rest.trim().split_whitespace().next().unwrap_or("0");
+                n.freq = num.parse::<f32>().map(|v| v as u32).unwrap_or(0);
+            } else if let Some(rest) = t.strip_prefix("signal:") {
+                let num = rest.trim().split_whitespace().next().unwrap_or("-100");
+                n.signal = num.parse::<f32>().map(|v| v as i32).unwrap_or(-100);
+            } else if t.starts_with("RSN:") || t.starts_with("WPA:") {
+                n.secured = true;
+            } else if let Some(rest) = t.strip_prefix("* Authentication suites:") {
+                for tok in rest.split_whitespace() {
+                    match tok {
+                        "PSK" | "PSK-SHA256" => n.has_psk = true,
+                        "SAE" => n.has_sae = true,
+                        _ => {}
+                    }
+                }
+            } else if let Some(rest) = t.strip_prefix("* Capabilities:") {
+                if rest.contains("MFP-capable") {
+                    n.pmf_capable = true;
+                }
+                if rest.contains("MFP-required") {
+                    n.pmf_required = true;
+                }
+            } else if t.starts_with("capability:") && t.contains("Privacy") {
+                n.secured = true;
+            }
+        }
+    }
+    if let Some(n) = cur.take() {
+        if !n.ssid_bytes.is_empty() {
+            nets.push(n);
+        }
+    }
+    nets
+}
+
+/// Запускает `iw dev <if> scan` (с выставлением домена RU) и возвращает все BSS.
+fn iw_scan_bss(name: &str) -> Result<Vec<WifiBss>, String> {
     let _ = run(&["ifconfig", name, "up"]);
     // Для 5 ГГц нужен национальный регуляторный домен: при мировом country=00
     // каналы 5 ГГц помечены NO_IR, и скан/подключение по ним не работают.
@@ -381,49 +507,28 @@ pub fn wifi_scan(name: &str) -> Result<Vec<WifiNet>, String> {
         let msg = if !err.is_empty() { err } else { out_s };
         return Err(format!("Сканирование не удалось: {}", tail_line(&msg)));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut nets: Vec<WifiNet> = Vec::new();
-    let mut cur: Option<WifiNet> = None;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with("BSS ") {
-            if let Some(n) = cur.take() {
-                if !n.ssid.is_empty() {
-                    nets.push(n);
-                }
-            }
-            cur = Some(WifiNet {
-                ssid: String::new(),
-                signal: -100,
-                secured: false,
-            });
-        } else if let Some(n) = cur.as_mut() {
-            if let Some(rest) = t.strip_prefix("SSID:") {
-                n.ssid = rest.trim().to_string();
-            } else if let Some(rest) = t.strip_prefix("signal:") {
-                let num = rest.trim().split_whitespace().next().unwrap_or("-100");
-                n.signal = num.parse::<f32>().map(|v| v as i32).unwrap_or(-100);
-            } else if t.starts_with("RSN:") || t.starts_with("WPA:") {
-                n.secured = true;
-            } else if t.starts_with("capability:") && t.contains("Privacy") {
-                n.secured = true;
-            }
-        }
-    }
-    if let Some(n) = cur.take() {
-        if !n.ssid.is_empty() {
-            nets.push(n);
-        }
-    }
+    Ok(parse_iw_scan(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn wifi_scan(name: &str) -> Result<Vec<WifiNet>, String> {
+    let bss = iw_scan_bss(name)?;
     // Убираем дубли SSID, оставляя сеть с самым сильным сигналом.
     let mut best: Vec<WifiNet> = Vec::new();
-    for n in nets {
-        if let Some(b) = best.iter_mut().find(|b| b.ssid == n.ssid) {
-            if n.signal > b.signal {
-                *b = n;
+    for n in bss {
+        if n.ssid.is_empty() {
+            continue;
+        }
+        let net = WifiNet {
+            ssid: n.ssid,
+            signal: n.signal,
+            secured: n.secured,
+        };
+        if let Some(b) = best.iter_mut().find(|b| b.ssid == net.ssid) {
+            if net.signal > b.signal {
+                *b = net;
             }
         } else {
-            best.push(n);
+            best.push(net);
         }
     }
     best.sort_by(|a, b| b.signal.cmp(&a.signal));
@@ -465,45 +570,63 @@ fn wpa_status(iface: &str) -> String {
 
 fn wifi_log_tail(log: &str, iface: &str, max: usize) -> Vec<String> {
     let prefix = format!("{}:", iface);
+    // Служебные события при остановке демона (SIGTERM) — не диагностика:
+    // без фильтра они вытесняют полезные строки о скане и ассоциации.
+    let noise = |l: &str| -> bool {
+        let low = l.to_lowercase();
+        low.contains("dscp-policy")
+            || low.contains("ctrl-event-terminating")
+            || low.contains("cancelling scan request")
+            || low.contains("cancelling authentication timeout")
+            || low.contains("wpa_bss_flush")
+            || low.contains("clear old pmk and ptk")
+            || low.contains("request to deauthenticate")
+            || low.contains("scanning -> disconnected")
+            || low.contains("removing interface")
+            || low.contains("wowlan status")
+            || low.contains("deinit ifname")
+            || low.contains("remove monitor interface")
+            || low.contains("unsubscribe mgmt frames")
+            || low.contains("stop p2p device")
+            || low.contains("delete p2p device")
+    };
     let interesting = |l: &str| -> bool {
         let low = l.to_lowercase();
-        l.starts_with(&prefix)
-            || l.contains("CTRL-EVENT")
-            || l.contains("rfkill")
-            || l.contains("reason=")
-            || l.contains("4-Way")
-            || l.contains("nl80211: Received scan results")
-            || low.contains("fail")
-            || low.contains("error")
-            || low.contains("no suitable network")
-            || low.contains("trying to associate")
-            || low.contains("associated with")
-            || low.contains("authentication")
+        !noise(l)
+            && (l.starts_with(&prefix)
+                || l.contains("CTRL-EVENT")
+                || l.contains("rfkill")
+                || l.contains("reason=")
+                || l.contains("4-Way")
+                || l.contains("nl80211: Received scan results")
+                || low.contains("received scan results")
+                || low.contains("no suitable network")
+                || low.contains("trying to associate")
+                || low.contains("associated with")
+                || low.contains("authentication")
+                || low.contains("scan completed")
+                || low.contains("fail")
+                || low.contains("error"))
+    };
+    let clip = |l: &str| -> String {
+        if l.chars().count() > 90 {
+            l.chars().take(90).collect::<String>() + "…"
+        } else {
+            l.to_string()
+        }
     };
     let mut v: Vec<String> = log
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && interesting(l))
-        .map(|l| {
-            if l.chars().count() > 90 {
-                l.chars().take(90).collect::<String>() + "…"
-            } else {
-                l.to_string()
-            }
-        })
+        .map(|l| clip(l))
         .collect();
     if v.is_empty() {
         v = log
             .lines()
             .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .map(|l| {
-                if l.chars().count() > 90 {
-                    l.chars().take(90).collect::<String>() + "…"
-                } else {
-                    l.to_string()
-                }
-            })
+            .filter(|l| !l.is_empty() && !noise(l))
+            .map(|l| clip(l))
             .collect();
     }
     let len = v.len();
@@ -535,19 +658,60 @@ fn cmd_text(prog: &str, args: &[&str]) -> String {
     }
 }
 
+/// Сводка кэшированных результатов сканирования (`iw dev <if> scan dump`):
+/// какие сети и на каких частотах видит драйвер.
+fn scan_dump_summary(name: &str) -> String {
+    match Command::new(IW)
+        .args(["dev", name, "scan", "dump"])
+        .env("PATH", PATH_ENV)
+        .output()
+    {
+        Ok(o) => {
+            let list = parse_iw_scan(&String::from_utf8_lossy(&o.stdout));
+            if list.is_empty() {
+                return "(нет результатов сканирования)\n".to_string();
+            }
+            let mut s = String::new();
+            for b in list {
+                s.push_str(&format!(
+                    "SSID=\"{}\" bssid={} freq={} signal={} secured={}\n",
+                    b.ssid, b.bssid, b.freq, b.signal, b.secured
+                ));
+            }
+            s
+        }
+        Err(e) => format!("(iw scan dump не запустился: {})\n", e),
+    }
+}
+
 /// Сохраняет подробный отчёт о сбое Wi‑Fi в /tmp и в доступные внешние
 /// каталоги (/mnt/...: общие папки VMware, данные, флешки), чтобы его можно
 /// было переслать или сфотографировать.
-fn save_wifi_report(name: &str, ssid: &str, diag: &str, status: &str) -> Vec<String> {
+fn save_wifi_report(
+    name: &str,
+    ssid: &str,
+    diag: &str,
+    status: &str,
+    scan_note: &str,
+    wpa_scan: &str,
+) -> Vec<String> {
     let mut rep = String::new();
     rep.push_str("Lumen OS - диагностика Wi-Fi\n");
     rep.push_str(&format!(
-        "interface: {}\nssid: {}\nresult: {}\n\n",
-        name, ssid, diag
+        "interface: {}\nssid: {}\nresult: {}\nскан: {}\n\n",
+        name, ssid, diag, scan_note
     ));
     rep.push_str("=== wpa_cli status (последний) ===\n");
     rep.push_str(status.trim());
-    rep.push_str("\n\n=== wpa.log (последние 120 строк) ===\n");
+    rep.push_str("\n\n=== wpa_cli scan_results ===\n");
+    if wpa_scan.trim().is_empty() {
+        rep.push_str("(пусто)");
+    } else {
+        rep.push_str(wpa_scan.trim());
+    }
+    rep.push_str("\n\n=== iw scan dump (найденные сети) ===\n");
+    rep.push_str(&scan_dump_summary(name));
+    rep.push_str("\n=== wpa.log (последние 120 строк) ===\n");
     let log = read_lossy("/tmp/wpa.log");
     let lines: Vec<&str> = log.lines().collect();
     let start = lines.len().saturating_sub(120);
@@ -647,23 +811,8 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
         return (false, "Пароль WPA должен быть не короче 8 символов".to_string());
     }
     let _ = fs::create_dir_all(WPA_CTRL_DIR);
-    let mut cfg = format!(
-        "ctrl_interface={}\ncountry=RU\nap_scan=1\n\nnetwork={{\n",
-        WPA_CTRL_DIR
-    );
-    cfg.push_str(&format!("    ssid=\"{}\"\n", wpa_escape(ssid)));
-    if pass.is_empty() {
-        cfg.push_str("    key_mgmt=NONE\n");
-    } else {
-        cfg.push_str(&format!(
-            "    psk=\"{}\"\n    key_mgmt=WPA-PSK SAE\n",
-            wpa_escape(pass)
-        ));
-    }
-    cfg.push_str("}\n");
-    if let Err(e) = fs::write("/tmp/wpa.conf", cfg) {
-        return (false, format!("Не удалось записать конфиг wpa_supplicant: {}", e));
-    }
+    // Сначала останавливаем прежний демон и поднимаем интерфейс, затем сканируем:
+    // так мы узнаём частоту (scan_freq) и BSSID выбранной сети.
     wifi_disconnect(name);
     let _ = run(&["ifconfig", name, "up"]);
     let _ = Command::new(IW)
@@ -671,6 +820,87 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
         .env("PATH", PATH_ENV)
         .output();
     std::thread::sleep(Duration::from_millis(300));
+
+    let target_bytes = ssid.as_bytes().to_vec();
+    let mut found: Option<WifiBss> = None;
+    let mut scan_err = String::new();
+    match iw_scan_bss(name) {
+        Ok(list) => {
+            for b in list {
+                // SSID из iw scan может быть экранирован (\xNN — кириллица и
+                // т. п.); сверяем и байты, и декодированную строку.
+                if b.ssid_bytes == target_bytes || b.ssid == ssid {
+                    if found
+                        .as_ref()
+                        .map(|f: &WifiBss| b.signal > f.signal)
+                        .unwrap_or(true)
+                    {
+                        found = Some(b);
+                    }
+                }
+            }
+        }
+        Err(e) => scan_err = e,
+    }
+    let scan_note = if let Some(b) = &found {
+        format!(
+            "сеть найдена: {} МГц, {} дБм, bssid {}",
+            b.freq, b.signal, b.bssid
+        )
+    } else if !scan_err.is_empty() {
+        format!("сканирование: {}", scan_err)
+    } else {
+        "при сканировании сеть не найдена (скрытая сеть?)".to_string()
+    };
+    let ssid_bytes: Vec<u8> = found
+        .as_ref()
+        .map(|b| b.ssid_bytes.clone())
+        .unwrap_or(target_bytes);
+    let mut ssid_hex = String::with_capacity(ssid_bytes.len() * 2);
+    for b in &ssid_bytes {
+        ssid_hex.push_str(&format!("{:02x}", b));
+    }
+
+    let mut cfg = format!(
+        "ctrl_interface={}\ncountry=RU\nap_scan=1\n\nnetwork={{\n",
+        WPA_CTRL_DIR
+    );
+    // ssid в hex — не зависит от экранирования кавычек и не-ASCII символов.
+    cfg.push_str(&format!("    ssid={}\n", ssid_hex));
+    if pass.is_empty() {
+        cfg.push_str("    key_mgmt=NONE\n");
+    } else {
+        // Тип защиты берём из RSN-сведений найденной сети: для WPA3-SAE нужен
+        // key_mgmt=SAE и обязательный PMF (ieee80211w=2), для WPA2 — WPA-PSK.
+        let (km, pmf): (&str, Option<u8>) = match &found {
+            Some(b) if b.has_sae && !b.has_psk => ("SAE", Some(2)),
+            Some(b) if b.has_psk => ("WPA-PSK", None),
+            Some(b) if b.has_sae => ("WPA-PSK SAE", Some(2)),
+            Some(_) => ("WPA-PSK SAE", None),
+            None => ("WPA-PSK SAE", Some(1)),
+        };
+        cfg.push_str(&format!(
+            "    psk=\"{}\"\n    key_mgmt={}\n",
+            wpa_escape(pass), km
+        ));
+        if let Some(m) = pmf {
+            cfg.push_str(&format!("    ieee80211w={}\n", m));
+        }
+    }
+    // scan_ssid=1 — искать и скрытые сети (probe-запросы с нужным SSID).
+    cfg.push_str("    scan_ssid=1\n");
+    if let Some(b) = &found {
+        if b.freq > 0 {
+            cfg.push_str(&format!("    scan_freq={}\n", b.freq));
+        }
+        if !b.bssid.is_empty() {
+            cfg.push_str(&format!("    bssid={}\n", b.bssid));
+        }
+    }
+    cfg.push_str("}\n");
+    if let Err(e) = fs::write("/tmp/wpa.conf", cfg) {
+        return (false, format!("Не удалось записать конфиг wpa_supplicant: {}", e));
+    }
 
     // В сборке wpa_supplicant без CONFIG_DEBUG_FILE нет опции -f, поэтому
     // запускаем его в фоне (без -B) и перенаправляем stdout/stderr в /tmp/wpa.log.
@@ -726,6 +956,14 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
     }
     if !connected {
         let diag_status = last_status.clone();
+        // Снимок scan_results от wpa_supplicant, пока демон ещё жив.
+        let mut wpa_scan_txt = String::new();
+        if !exited_early {
+            wpa_scan_txt = cmd_text(
+                WPA_CLI,
+                &["-i", name, "-p", WPA_CTRL_DIR, "scan_results"],
+            );
+        }
         // Если демон ещё жив — останавливаем его (SIGTERM, затем SIGKILL),
         // чтобы стек stdio сбросил лог на диск. Это не аварийное завершение,
         // поэтому не пишем «wpa_supplicant завершился (код 0)».
@@ -779,7 +1017,7 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
         if diag.chars().count() > 240 {
             diag = diag.chars().take(240).collect::<String>() + "…";
         }
-        let saved = save_wifi_report(name, ssid, &diag, &diag_status);
+        let saved = save_wifi_report(name, ssid, &diag, &diag_status, &scan_note, &wpa_scan_txt);
         if let Some(p) = saved.first() {
             diag.push_str(&format!(" [отчёт: {}]", p));
         }
