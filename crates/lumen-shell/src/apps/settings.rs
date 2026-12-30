@@ -76,6 +76,7 @@ pub struct SettingsApp {
     wifi_sel: Option<usize>,
     wifi_ssid: String,
     wifi_pass: String,
+    wifi_show_pass: bool,
     // --- статус ---
     notice: String,
     notice_ok: bool,
@@ -114,6 +115,7 @@ impl SettingsApp {
             wifi_sel: None,
             wifi_ssid: String::new(),
             wifi_pass: String::new(),
+            wifi_show_pass: false,
             notice: String::new(),
             notice_ok: true,
             last_refresh: Instant::now(),
@@ -288,6 +290,11 @@ impl SettingsApp {
             Rect::new(x + 248, y, 232, 36),
             Rect::new(x + 496, y, 160, 36),
         )
+    }
+    /// Небольшая кнопка «Показать/Скрыть» справа от подписи «Пароль».
+    fn wifi_show_rect(cr: Rect) -> Rect {
+        let (_r_ssid, r_pass, _r_conn) = Self::wifi_field_rects(cr);
+        Rect::new(r_pass.right() - 96, r_pass.y - 27, 96, 23)
     }
 
     fn scan_wifi(&mut self) {
@@ -467,6 +474,10 @@ impl SettingsApp {
             self.focus = Field::None;
             return;
         }
+        if Self::wifi_show_rect(cr).contains(x, y) {
+            self.wifi_show_pass = !self.wifi_show_pass;
+            return;
+        }
         if Self::wifi_scan_rect(cr).contains(x, y) {
             self.scan_wifi();
             return;
@@ -479,6 +490,11 @@ impl SettingsApp {
         for i in 0..self.networks.len().min(visible) {
             if Self::wifi_row_rect(cr, i).contains(x, y) {
                 let n = self.networks[i].clone();
+                // При выборе другой сети старый (возможно, неверный) пароль
+                // очищается, чтобы не смешиваться с новым вводом.
+                if self.wifi_ssid != n.ssid {
+                    self.wifi_pass.clear();
+                }
                 self.wifi_ssid = n.ssid.clone();
                 self.wifi_sel = Some(i);
                 self.focus = if n.secured { Field::WifiPass } else { Field::None };
@@ -1032,6 +1048,17 @@ impl SettingsApp {
             TEXT_DIM,
             Some(cr),
         );
+        let bshow = Self::wifi_show_rect(cr);
+        let hshow = matches!(mouse, Some((mx, my)) if bshow.contains(mx, my));
+        ui::button(
+            c,
+            &fonts.f13,
+            bshow,
+            if self.wifi_show_pass { "Скрыть" } else { "Показать" },
+            ui::Btn::Ghost,
+            hshow,
+            true,
+        );
         ui::input_field(
             c,
             fonts,
@@ -1041,12 +1068,16 @@ impl SettingsApp {
             blink,
             "имя сети",
         );
-        let masked: String = "*".repeat(self.wifi_pass.chars().count());
+        let pass_shown = if self.wifi_show_pass {
+            self.wifi_pass.clone()
+        } else {
+            "*".repeat(self.wifi_pass.chars().count())
+        };
         ui::input_field(
             c,
             fonts,
             r_pass,
-            &masked,
+            &pass_shown,
             self.focus == Field::WifiPass,
             blink,
             "пароль WPA2",

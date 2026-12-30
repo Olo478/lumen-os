@@ -636,17 +636,20 @@ fn wifi_log_tail(log: &str, iface: &str, max: usize) -> Vec<String> {
         if l.chars().count() <= 90 {
             return l.to_string();
         }
-        // Длинную строку обрезаем так, чтобы не потерять «reason=…» в конце
-        // (например, CTRL-EVENT-SSID-TEMP-DISABLED … reason=WRONG_KEY).
-        if let Some(pos) = l.find("reason=") {
-            let tail = &l[pos..];
-            let tail_n = tail.chars().count();
-            if tail_n + 14 <= 90 {
-                let head_n = 90 - tail_n - 1;
-                let mut s: String = l.chars().take(head_n).collect();
-                s.push('…');
-                s.push_str(tail);
-                return s;
+        // Длинную строку обрезаем так, чтобы не потерять «reason=…» или
+        // «status_code=…» в конце (CTRL-EVENT-SSID-TEMP-DISABLED … reason=WRONG_KEY
+        // или CTRL-EVENT-AUTH-REJECT <MAC> … status_code=15).
+        for key in ["reason=", "status_code="] {
+            if let Some(pos) = l.find(key) {
+                let tail = &l[pos..];
+                let tail_n = tail.chars().count();
+                if tail_n + 14 <= 90 {
+                    let head_n = 90 - tail_n - 1;
+                    let mut s: String = l.chars().take(head_n).collect();
+                    s.push('…');
+                    s.push_str(tail);
+                    return s;
+                }
             }
         }
         l.chars().take(90).collect::<String>() + "…"
@@ -946,7 +949,13 @@ fn wifi_strategies(bsses: &[WifiBss], pass: &str) -> Vec<WifiStrategy> {
     out
 }
 
-fn wpa_conf_text(ssid_hex: &str, pass: &str, st: &WifiStrategy, freqs: &[u32]) -> String {
+fn wpa_conf_text(
+    ssid_hex: &str,
+    pass: &str,
+    st: &WifiStrategy,
+    freqs: &[u32],
+    bssid: Option<&str>,
+) -> String {
     let mut cfg = format!("ctrl_interface={}\ncountry=RU\nap_scan=1\n", WPA_CTRL_DIR);
     if st.sae_both {
         // sae_pwe — глобальный параметр: 2 = и hunting-and-pecking, и H2E.
@@ -977,6 +986,12 @@ fn wpa_conf_text(ssid_hex: &str, pass: &str, st: &WifiStrategy, freqs: &[u32]) -
         let list: Vec<String> = freqs.iter().map(|f| f.to_string()).collect();
         cfg.push_str(&format!("    scan_freq={}\n", list.join(" ")));
     }
+    // Привязка к конкретной точке (только для повторных попыток по одной BSS).
+    if let Some(b) = bssid {
+        if !b.is_empty() {
+            cfg.push_str(&format!("    bssid={}\n", b));
+        }
+    }
     cfg.push_str("}\n");
     cfg
 }
@@ -984,11 +999,46 @@ fn wpa_conf_text(ssid_hex: &str, pass: &str, st: &WifiStrategy, freqs: &[u32]) -
 /// Итог неудачной попытки подключения с данной стратегией.
 struct AttemptFail {
     /// Короткая причина для сообщения: «за N с соединение не установлено»,
-    /// «отказ ассоциации (ASSOC-REJECT, status_code=16)», «неверный пароль» и т. п.
+    /// «отказ ассоциации (ASSOC-REJECT, status_code=16)», «пароль отклонён …» и т. п.
     reason: String,
     status: String,
     log: String,
     wpa_scan: String,
+    /// Сбой на первичном PSK 4-Way Handshake (wpa_supplicant: reason=WRONG_KEY).
+    wrong_key: bool,
+}
+
+/// Сводка обмена 4-Way Handshake из лога wpa_supplicant: сколько раз получено
+/// M1/M3 и отправлено M2/M4. Если M1 повторяется, а M3 нет — AP не принял M2
+/// (ключ/параметры) или не прислал M3; если M1 нет вовсе — EAPOL не дошёл.
+fn four_way_summary(log: &str) -> Option<String> {
+    let m1 = log.matches("RX message 1 of 4-Way Handshake").count();
+    let m2 = log.matches("Sending EAPOL-Key 2/4").count();
+    let m3 = log.matches("RX message 3 of 4-Way Handshake").count();
+    let m4 = log.matches("Sending EAPOL-Key 4/4").count();
+    if m1 + m2 + m3 + m4 == 0 {
+        None
+    } else {
+        Some(format!("M1×{}, M2×{}, M3×{}, M4×{}", m1, m2, m3, m4))
+    }
+}
+
+/// BSSID точки, на которой шёл 4-Way Handshake (из лога wpa_supplicant).
+fn assoc_bssid_from_log(log: &str) -> Option<String> {
+    for key in ["RX message 1 of 4-Way Handshake from ", "Associated with "] {
+        if let Some(p) = log.rfind(key) {
+            let rest = &log[p + key.len()..];
+            let b: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit() || *c == ':')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if b.contains(':') && b.len() >= 11 {
+                return Some(b);
+            }
+        }
+    }
+    None
 }
 
 enum AttemptOutcome {
@@ -1026,6 +1076,7 @@ fn run_wifi_attempt(
     pass: &str,
     freqs: &[u32],
     known_bssids: &[String],
+    bssid: Option<&str>,
     attempt_ms: u64,
 ) -> AttemptOutcome {
     let fail = |reason: String, status: String, log: String, wpa_scan: String| AttemptFail {
@@ -1033,8 +1084,9 @@ fn run_wifi_attempt(
         status,
         log,
         wpa_scan,
+        wrong_key: false,
     };
-    let cfg = wpa_conf_text(ssid_hex, pass, st, freqs);
+    let cfg = wpa_conf_text(ssid_hex, pass, st, freqs, bssid);
     if let Err(e) = fs::write("/tmp/wpa.conf", &cfg) {
         return AttemptOutcome::Failed(fail(
             format!("не удалось записать конфиг wpa_supplicant: {}", e),
@@ -1092,6 +1144,7 @@ fn run_wifi_attempt(
     let mut connected = false;
     let mut exited: Option<std::process::ExitStatus> = None;
     let mut wrong_key = false;
+    let mut sae_wrong = false;
     let mut failure: Option<String> = None;
     let mut first_reject: Option<Instant> = None;
     let mut last_skip: Option<(usize, Instant)> = None;
@@ -1116,7 +1169,11 @@ fn run_wifi_attempt(
             connected = true;
             break;
         }
-        // Неверный пароль: однозначная причина, другие стратегии не помогут.
+        // Сбой на первичном PSK 4-Way Handshake: wpa_supplicant печатает
+        // reason=WRONG_KEY, хотя could_be_psk_mismatch() срабатывает при любом
+        // обрыве на этом этапе. Завершаем попытку; wifi_connect попробует
+        // другие стратегии и точки доступа, а если все не помогут — вернётся к
+        // этой причине.
         if log.contains("reason=WRONG_KEY") {
             wrong_key = true;
             break;
@@ -1184,6 +1241,15 @@ fn run_wifi_attempt(
                 } else {
                     ""
                 };
+                // AUTH-REJECT при SAE со status_code=15 (challenge failure):
+                // неверный пароль; WRONG_KEY для SAE wpa_supplicant не печатает.
+                if ev == "AUTH-REJECT"
+                    && last_reject.contains("auth_type=3")
+                    && last_reject.contains("status_code=15")
+                {
+                    sae_wrong = true;
+                    break;
+                }
                 failure = Some(format!("{} ({}{}{})", kind, ev, code, to));
                 break;
             }
@@ -1266,7 +1332,17 @@ fn run_wifi_attempt(
     }
     let log = read_lossy("/tmp/wpa.log");
     let reason = if wrong_key {
-        "неверный пароль".to_string()
+        let mut s = String::from(
+            "пароль отклонён: 4-Way Handshake failed (WRONG_KEY",
+        );
+        if let Some(sum) = four_way_summary(&log) {
+            s.push_str("; ");
+            s.push_str(&sum);
+        }
+        s.push(')');
+        s
+    } else if sae_wrong {
+        "пароль отклонён: SAE AUTH-REJECT (status_code=15)".to_string()
     } else if let Some(f) = failure {
         f
     } else if let Some(st) = exited.as_ref() {
@@ -1279,8 +1355,10 @@ fn run_wifi_attempt(
         let secs = (start.elapsed().as_millis() + 999) / 1000;
         format!("за {} с соединение не установлено", secs.max(1))
     };
-    let f = fail(reason, status_now, log, wpa_scan);
-    if wrong_key {
+    let bad_pass = wrong_key || sae_wrong;
+    let mut f = fail(reason, status_now, log, wpa_scan);
+    f.wrong_key = bad_pass;
+    if bad_pass {
         AttemptOutcome::WrongPassword(f)
     } else {
         AttemptOutcome::Failed(f)
@@ -1360,23 +1438,68 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
         .collect();
     let strategies = wifi_strategies(&found_list, pass);
 
+    // План попытки: стратегия защиты, опционально привязка к одной точке (BSSID)
+    // и частоты для сканирования.
+    struct AttemptPlan {
+        st: WifiStrategy,
+        bssid: Option<String>,
+        freqs: Vec<u32>,
+        label: String,
+    }
+    let mut queue: std::collections::VecDeque<AttemptPlan> = strategies
+        .into_iter()
+        .map(|st| AttemptPlan {
+            label: st.label.to_string(),
+            st,
+            bssid: None,
+            freqs: freqs.clone(),
+        })
+        .collect();
+    // Различные точки доступа этого SSID (BSSID, частота) по убыванию сигнала.
+    let mut bss_points: Vec<(String, u32)> = Vec::new();
+    for b in &found_list {
+        let id = b.bssid.to_ascii_lowercase();
+        if !id.is_empty() && !bss_points.iter().any(|(x, _)| *x == id) {
+            bss_points.push((id, b.freq));
+        }
+    }
+
     let total_start = Instant::now();
-    const TOTAL_MS: u64 = 40_000;
+    const TOTAL_MS: u64 = 45_000;
     let mut attempts: Vec<String> = Vec::new();
     let mut last_fail: Option<AttemptFail> = None;
-    for (idx, st) in strategies.iter().enumerate() {
+    let mut last_wrong: Option<AttemptFail> = None;
+    let mut expanded_after_wrong = false;
+    let mut plan_no: usize = 0;
+    while let Some(plan) = queue.pop_front() {
         let left = TOTAL_MS.saturating_sub(total_start.elapsed().as_millis() as u64);
-        if idx > 0 {
+        if plan_no > 0 {
             if left < 3000 {
                 break;
             }
             // Даём драйверу мгновение после остановки предыдущего демона.
             std::thread::sleep(Duration::from_millis(200));
         }
+        plan_no += 1;
         let base_ms = if found.is_none() { 18_000 } else { 15_000 };
         let attempt_ms = base_ms.min(left.max(3000));
         let t0 = Instant::now();
-        match run_wifi_attempt(name, &ssid_hex, st, pass, &freqs, &known_bssids, attempt_ms) {
+        // Для попытки с привязкой к точке «все BSS отклонены» = только эта точка.
+        let known_for_attempt: Vec<String> = match &plan.bssid {
+            Some(b) => vec![b.clone()],
+            None => known_bssids.clone(),
+        };
+        let outcome = run_wifi_attempt(
+            name,
+            &ssid_hex,
+            &plan.st,
+            pass,
+            &plan.freqs,
+            &known_for_attempt,
+            plan.bssid.as_deref(),
+            attempt_ms,
+        );
+        match outcome {
             AttemptOutcome::Connected(mut child) => {
                 // Соединение установлено: демон продолжает работать, забираем
                 // его в фоновый поток, чтобы процесс не остался зомби при выходе.
@@ -1398,17 +1521,52 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
                 );
             }
             AttemptOutcome::WrongPassword(f) => {
-                attempts.push(format!(
-                    "{}: неверный пароль ({:.1} с)",
-                    st.label,
-                    t0.elapsed().as_secs_f32()
-                ));
-                last_fail = Some(f);
-                break;
+                let secs = t0.elapsed().as_secs_f32();
+                let mut line = format!("{}: {} ({:.1} с)", plan.label, f.reason, secs);
+                let tail = wifi_log_tail(&f.log, name, 2);
+                if !tail.is_empty() {
+                    line.push_str(&format!("\n    {}", clip_chars(&tail.join(" | "), 180)));
+                }
+                attempts.push(line);
+                // Сбой 4-way с PSK — не повод сразу объявлять пароль неверным:
+                // could_be_psk_mismatch() в wpa_supplicant срабатывает при любом
+                // обрыве на первичном 4-way (кратковременный сбой, другая точка
+                // SSID, другой вариант защиты). Пробуем остальные стратегии и
+                // точки, а причину запоминаем для итогового сообщения.
+                let failed_bssid = assoc_bssid_from_log(&f.log);
+                last_wrong = Some(f);
+                if !expanded_after_wrong {
+                    expanded_after_wrong = true;
+                    let mut points = bss_points.clone();
+                    // Точку, на которой сорвался 4-way, пробуем последней.
+                    if let Some(fb) = &failed_bssid {
+                        if let Some(pos) = points.iter().position(|(id, _)| id == fb) {
+                            let p = points.remove(pos);
+                            points.push(p);
+                        }
+                    }
+                    if points.is_empty() {
+                        queue.push_front(AttemptPlan {
+                            label: format!("{} (повтор)", plan.st.label),
+                            st: plan.st.clone(),
+                            bssid: None,
+                            freqs: plan.freqs.clone(),
+                        });
+                    } else {
+                        for (id, freq) in points.into_iter().rev() {
+                            queue.push_front(AttemptPlan {
+                                label: format!("{} @ {}", plan.st.label, id),
+                                st: plan.st.clone(),
+                                bssid: Some(id),
+                                freqs: if freq > 0 { vec![freq] } else { Vec::new() },
+                            });
+                        }
+                    }
+                }
             }
             AttemptOutcome::Failed(f) => {
                 let secs = t0.elapsed().as_secs_f32();
-                let mut line = format!("{}: {} ({:.1} с)", st.label, f.reason, secs);
+                let mut line = format!("{}: {} ({:.1} с)", plan.label, f.reason, secs);
                 let tail = wifi_log_tail(&f.log, name, 2);
                 if !tail.is_empty() {
                     line.push_str(&format!("\n    {}", clip_chars(&tail.join(" | "), 180)));
@@ -1419,28 +1577,38 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
         }
     }
 
-    let f = last_fail.unwrap_or_else(|| AttemptFail {
+    let f = last_wrong.or(last_fail).unwrap_or_else(|| AttemptFail {
         reason: "нет доступных стратегий подключения".to_string(),
         status: String::new(),
         log: String::new(),
         wpa_scan: String::new(),
+        wrong_key: false,
     });
     let mut parts: Vec<String> = Vec::new();
     parts.push(f.reason.clone());
-    if let Some(l) = f.status.lines().find(|l| l.starts_with("wpa_state=")) {
-        parts.push(l.trim().to_string());
-    } else if !f.status.trim().is_empty() && !f.status.starts_with("Failed to connect to non-global")
-    {
-        if let Some(l) = f.status.lines().last() {
-            let t = l.trim();
-            if !t.is_empty() {
-                parts.push(t.to_string());
+    if f.wrong_key {
+        // Для сбоя 4-way достаточно причины (в ней WRONG_KEY и счётчики M1..M4)
+        // и строки CTRL-EVENT-SSID-TEMP-DISABLED с reason=WRONG_KEY.
+        let tail = wifi_log_tail(&f.log, name, 1);
+        if !tail.is_empty() {
+            parts.push(tail.join(" | "));
+        }
+    } else {
+        if let Some(l) = f.status.lines().find(|l| l.starts_with("wpa_state=")) {
+            parts.push(l.trim().to_string());
+        } else if !f.status.trim().is_empty() && !f.status.starts_with("Failed to connect to non-global")
+        {
+            if let Some(l) = f.status.lines().last() {
+                let t = l.trim();
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                }
             }
         }
-    }
-    let tail = wifi_log_tail(&f.log, name, 2);
-    if !tail.is_empty() {
-        parts.push(tail.join(" | "));
+        let tail = wifi_log_tail(&f.log, name, 2);
+        if !tail.is_empty() {
+            parts.push(tail.join(" | "));
+        }
     }
     let mut diag = parts.join("; ");
     if diag.chars().count() > 240 {
