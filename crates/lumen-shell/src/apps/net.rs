@@ -5,7 +5,7 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PATH_ENV: &str = "/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin";
 const BUSYBOX: &str = "/bin/busybox";
@@ -373,8 +373,10 @@ struct WifiBss {
     freq: u32,
     signal: i32,
     secured: bool,
-    /// RSN: есть WPA2-PSK (PSK/PSK-SHA256).
+    /// RSN: есть WPA2-PSK (AKM PSK).
     has_psk: bool,
+    /// RSN: есть WPA2-PSK-SHA256 (WPA2-Personal с обязательным PMF).
+    has_psk256: bool,
     /// RSN: есть WPA3-SAE.
     has_sae: bool,
     pmf_capable: bool,
@@ -440,6 +442,7 @@ fn parse_iw_scan(text: &str) -> Vec<WifiBss> {
                 signal: -100,
                 secured: false,
                 has_psk: false,
+                has_psk256: false,
                 has_sae: false,
                 pmf_capable: false,
                 pmf_required: false,
@@ -462,7 +465,8 @@ fn parse_iw_scan(text: &str) -> Vec<WifiBss> {
             } else if let Some(rest) = t.strip_prefix("* Authentication suites:") {
                 for tok in rest.split_whitespace() {
                     match tok {
-                        "PSK" | "PSK-SHA256" => n.has_psk = true,
+                        "PSK" => n.has_psk = true,
+                        "PSK-SHA256" => n.has_psk256 = true,
                         "SAE" => n.has_sae = true,
                         _ => {}
                     }
@@ -539,6 +543,14 @@ fn wpa_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect::<String>() + "…"
+    }
+}
+
 fn read_lossy(path: &str) -> String {
     fs::read(path)
         .map(|b| String::from_utf8_lossy(&b).to_string())
@@ -594,6 +606,12 @@ fn wifi_log_tail(log: &str, iface: &str, max: usize) -> Vec<String> {
             || low.contains("ignore list")
             // Наши же вызовы wpa_cli (status/scan_results) тоже пишутся в лог.
             || low.contains("control interface")
+            // Переходы конечного автомата wpa_supplicant (State: A -> B) — не диагностика.
+            || low.contains(": state: ")
+            // Служебный отладочный вывод сканирования wpa_supplicant.
+            || low.contains("shared radio frequencies")
+            || low.contains("determining shared")
+            || low.contains("completed iteration")
     };
     let interesting = |l: &str| -> bool {
         let low = l.to_lowercase();
@@ -610,6 +628,7 @@ fn wifi_log_tail(log: &str, iface: &str, max: usize) -> Vec<String> {
                 || low.contains("associated with")
                 || low.contains("authentication")
                 || low.contains("scan completed")
+                || low.contains("skip rsn ie")
                 || low.contains("fail")
                 || low.contains("error"))
     };
@@ -732,6 +751,7 @@ fn save_wifi_report(
     status: &str,
     scan_note: &str,
     wpa_scan: &str,
+    attempts: &[String],
 ) -> Vec<String> {
     let mut rep = String::new();
     rep.push_str("Lumen OS - диагностика Wi-Fi\n");
@@ -739,7 +759,16 @@ fn save_wifi_report(
         "interface: {}\nssid: {}\nresult: {}\nскан: {}\n\n",
         name, ssid, diag, scan_note
     ));
-    rep.push_str("=== wpa_cli status (последний) ===\n");
+    rep.push_str("=== попытки подключения (стратегии защиты) ===\n");
+    if attempts.is_empty() {
+        rep.push_str("(нет)\n");
+    } else {
+        for a in attempts {
+            rep.push_str(a);
+            rep.push('\n');
+        }
+    }
+    rep.push_str("\n=== wpa_cli status (последний) ===\n");
     rep.push_str(status.trim());
     rep.push_str("\n\n=== wpa_cli scan_results ===\n");
     if wpa_scan.trim().is_empty() {
@@ -839,6 +868,425 @@ fn save_wifi_report(
     saved
 }
 
+/// Вариант защиты в network-блоке wpa_supplicant: одна «стратегия» подключения.
+#[derive(Clone, PartialEq)]
+struct WifiStrategy {
+    /// Короткое имя для сообщений и отчёта.
+    label: &'static str,
+    /// Значение key_mgmt (или NONE для открытой сети).
+    key_mgmt: &'static str,
+    /// ieee80211w: 0 — PMF выключен, 1 — опционально, 2 — обязателен.
+    pmf: u8,
+    /// Включить глобальный sae_pwe=2 (H2E + hunting-and-pecking) для SAE.
+    sae_both: bool,
+}
+
+/// Порядок стратегий по RSN-сведениям из скана (объединённым по всем BSS
+/// выбранного SSID). Первой идёт наиболее вероятная и совместимая защита;
+/// если она не подходит (AP отклонил ассоциацию/аутентификацию или не
+/// принял параметры защиты), переходим к следующей.
+fn wifi_strategies(bsses: &[WifiBss], pass: &str) -> Vec<WifiStrategy> {
+    let mut out: Vec<WifiStrategy> = Vec::new();
+    let mut add = |label: &'static str, key_mgmt: &'static str, pmf: u8, sae_both: bool| {
+        let st = WifiStrategy {
+            label,
+            key_mgmt,
+            pmf,
+            sae_both,
+        };
+        if !out
+            .iter()
+            .any(|x| x.key_mgmt == st.key_mgmt && x.pmf == st.pmf && x.sae_both == st.sae_both)
+        {
+            out.push(st);
+        }
+    };
+    let any = !bsses.is_empty();
+    let secured = bsses.iter().any(|b| b.secured);
+    if pass.is_empty() || (any && !secured) {
+        // Открытая сеть (или пароль не задан — подключаемся без ключа).
+        add("открытая сеть", "NONE", 0, false);
+        return out;
+    }
+    let psk = bsses.iter().any(|b| b.has_psk);
+    let psk_plain = bsses.iter().any(|b| b.has_psk && !b.pmf_required);
+    let psk256 = bsses.iter().any(|b| b.has_psk256);
+    let sae = bsses.iter().any(|b| b.has_sae);
+    if psk || psk256 || sae {
+        if psk_plain {
+            add("WPA2-PSK", "WPA-PSK", 0, false);
+        }
+        if psk {
+            // PSK с обязательным PMF (MFP-required) или запасной вариант,
+            // если AP не принял ассоциацию без PMF.
+            add("WPA2-PSK + PMF", "WPA-PSK", 2, false);
+        }
+        if psk256 {
+            add("WPA2-PSK-SHA256", "WPA-PSK-SHA256", 2, false);
+        }
+        if sae {
+            add("WPA3-SAE", "SAE", 2, false);
+            add("WPA3-SAE (H2E)", "SAE", 2, true);
+        }
+        // Общий переходный вариант WPA2/WPA3: wpa_supplicant сам выберет
+        // PSK или SAE в зависимости от AP.
+        add("WPA2/WPA3 (PSK+SAE)", "WPA-PSK SAE", 1, false);
+        if !psk {
+            // Скан не показал PSK (WPA3-SAE или ошибка разбора RSN): в конце
+            // пробуем обычный WPA2-PSK.
+            add("WPA2-PSK", "WPA-PSK", 0, false);
+        }
+    } else {
+        // Защищённая сеть с неизвестным AKM (WPA-Enterprise, WPA1 и т. п.)
+        // или сеть не найдена при скане (возможно, скрытая): пробуем основные.
+        add("WPA2-PSK", "WPA-PSK", 0, false);
+        add("WPA2/WPA3 (PSK+SAE)", "WPA-PSK SAE", 1, false);
+        add("WPA3-SAE", "SAE", 2, false);
+    }
+    out
+}
+
+fn wpa_conf_text(ssid_hex: &str, pass: &str, st: &WifiStrategy, freqs: &[u32]) -> String {
+    let mut cfg = format!("ctrl_interface={}\ncountry=RU\nap_scan=1\n", WPA_CTRL_DIR);
+    if st.sae_both {
+        // sae_pwe — глобальный параметр: 2 = и hunting-and-pecking, и H2E.
+        cfg.push_str("sae_pwe=2\n");
+    }
+    cfg.push_str("\nnetwork={\n");
+    // ssid в hex — не зависит от экранирования кавычек и не-ASCII символов.
+    cfg.push_str(&format!("    ssid={}\n", ssid_hex));
+    if st.key_mgmt == "NONE" {
+        cfg.push_str("    key_mgmt=NONE\n");
+    } else {
+        cfg.push_str(&format!(
+            "    psk=\"{}\"\n    key_mgmt={}\n",
+            wpa_escape(pass),
+            st.key_mgmt
+        ));
+        if st.pmf > 0 {
+            cfg.push_str(&format!("    ieee80211w={}\n", st.pmf));
+        }
+    }
+    // scan_ssid=1 — искать и скрытые сети (probe-запросы с нужным SSID).
+    cfg.push_str("    scan_ssid=1\n");
+    if !freqs.is_empty() {
+        // Частоты всех найденных BSS этой сети (и 2,4, и 5 ГГц), без лишних
+        // каналов. BSSID не фиксируем: если одна точка доступа отклоняет
+        // ассоциацию, wpa_supplicant сам занесёт её в ignore-list и попробует
+        // следующую точку того же SSID.
+        let list: Vec<String> = freqs.iter().map(|f| f.to_string()).collect();
+        cfg.push_str(&format!("    scan_freq={}\n", list.join(" ")));
+    }
+    cfg.push_str("}\n");
+    cfg
+}
+
+/// Итог неудачной попытки подключения с данной стратегией.
+struct AttemptFail {
+    /// Короткая причина для сообщения: «за N с соединение не установлено»,
+    /// «отказ ассоциации (ASSOC-REJECT, status_code=16)», «неверный пароль» и т. п.
+    reason: String,
+    status: String,
+    log: String,
+    wpa_scan: String,
+}
+
+enum AttemptOutcome {
+    Connected(std::process::Child),
+    WrongPassword(AttemptFail),
+    Failed(AttemptFail),
+}
+
+fn reject_bssid(line: &str) -> Option<String> {
+    let rest = if let Some(p) = line.find("bssid=") {
+        &line[p + 6..]
+    } else if let Some(p) = line.find("CTRL-EVENT-AUTH-REJECT") {
+        // WPA_EVENT_AUTH_REJECT печатается как «CTRL-EVENT-AUTH-REJECT <MAC> …»
+        line[p + "CTRL-EVENT-AUTH-REJECT".len()..].trim_start()
+    } else {
+        return None;
+    };
+    let b: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit() || *c == ':')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if b.contains(':') && b.len() >= 11 {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_wifi_attempt(
+    name: &str,
+    ssid_hex: &str,
+    st: &WifiStrategy,
+    pass: &str,
+    freqs: &[u32],
+    known_bssids: &[String],
+    attempt_ms: u64,
+) -> AttemptOutcome {
+    let fail = |reason: String, status: String, log: String, wpa_scan: String| AttemptFail {
+        reason,
+        status,
+        log,
+        wpa_scan,
+    };
+    let cfg = wpa_conf_text(ssid_hex, pass, st, freqs);
+    if let Err(e) = fs::write("/tmp/wpa.conf", &cfg) {
+        return AttemptOutcome::Failed(fail(
+            format!("не удалось записать конфиг wpa_supplicant: {}", e),
+            String::new(),
+            String::new(),
+            String::new(),
+        ));
+    }
+    // В сборке wpa_supplicant без CONFIG_DEBUG_FILE нет опции -f, поэтому
+    // запускаем его в фоне (без -B) и перенаправляем stdout/stderr в /tmp/wpa.log.
+    let log_file = match fs::File::create("/tmp/wpa.log") {
+        Ok(f) => f,
+        Err(e) => {
+            return AttemptOutcome::Failed(fail(
+                format!("не удалось создать /tmp/wpa.log: {}", e),
+                String::new(),
+                String::new(),
+                String::new(),
+            ))
+        }
+    };
+    let log_err = match log_file.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            return AttemptOutcome::Failed(fail(
+                format!("не удалось открыть лог wpa_supplicant: {}", e),
+                String::new(),
+                String::new(),
+                String::new(),
+            ))
+        }
+    };
+    let mut child = match Command::new(WPA_SUPPLICANT)
+        .args(["-i", name, "-c", "/tmp/wpa.conf", "-D", "nl80211", "-d"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .env("PATH", PATH_ENV)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return AttemptOutcome::Failed(fail(
+                format!("wpa_supplicant не запустился: {}", e),
+                String::new(),
+                String::new(),
+                String::new(),
+            ))
+        }
+    };
+    let _ = fs::write("/tmp/wpa.pid", format!("{}\n", child.id()));
+    let start = Instant::now();
+    let limit = Duration::from_millis(attempt_ms);
+    let mut last_status = String::new();
+    let mut connected = false;
+    let mut exited: Option<std::process::ExitStatus> = None;
+    let mut wrong_key = false;
+    let mut failure: Option<String> = None;
+    let mut first_reject: Option<Instant> = None;
+    let mut last_skip: Option<(usize, Instant)> = None;
+    let mut poll_i: u32 = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        // Состояние спрашиваем у wpa_cli (лог может быть буферизован).
+        if poll_i % 2 == 0 {
+            last_status = wpa_status(name);
+            if last_status.contains("wpa_state=COMPLETED") {
+                connected = true;
+                break;
+            }
+        }
+        poll_i += 1;
+        if let Ok(Some(ex)) = child.try_wait() {
+            exited = Some(ex);
+            break;
+        }
+        let log = read_lossy("/tmp/wpa.log");
+        if log.contains("CTRL-EVENT-CONNECTED") {
+            connected = true;
+            break;
+        }
+        // Неверный пароль: однозначная причина, другие стратегии не помогут.
+        if log.contains("reason=WRONG_KEY") {
+            wrong_key = true;
+            break;
+        }
+        // Повторные неудачи заставили wpa_supplicant временно отключить сеть
+        // (CONN_FAILED и т. п.) — эта стратегия исчерпана.
+        if let Some(l) = log
+            .lines()
+            .rev()
+            .find(|l| l.contains("CTRL-EVENT-SSID-TEMP-DISABLED"))
+        {
+            let mut r = String::new();
+            if let Some(p) = l.find("reason=") {
+                r = l[p + 7..].split_whitespace().next().unwrap_or("").to_string();
+            }
+            let txt = if r.is_empty() {
+                "сеть временно отключена wpa_supplicant".to_string()
+            } else {
+                format!("сеть временно отключена wpa_supplicant (reason={})", r)
+            };
+            failure = Some(txt);
+            break;
+        }
+        // ASSOC-REJECT / AUTH-REJECT: wpa_supplicant сам заносит отклонённый
+        // BSSID в ignore-list и через 0,1–1 с пробует следующую точку доступа
+        // того же SSID. Ждём, пока не будут отклонены все известные BSSID или
+        // не выйдет время на перебор (4,5 с с первого отказа).
+        let mut rejected: Vec<String> = Vec::new();
+        let mut last_reject = String::new();
+        for l in log.lines() {
+            if l.contains("CTRL-EVENT-ASSOC-REJECT") || l.contains("CTRL-EVENT-AUTH-REJECT") {
+                last_reject = l.trim().to_string();
+                if let Some(b) = reject_bssid(l) {
+                    if !rejected.contains(&b) {
+                        rejected.push(b);
+                    }
+                }
+            }
+        }
+        if !last_reject.is_empty() {
+            let now = Instant::now();
+            let first = *first_reject.get_or_insert(now);
+            let all_rejected = !known_bssids.is_empty()
+                && known_bssids
+                    .iter()
+                    .all(|kb| rejected.iter().any(|r| r.eq_ignore_ascii_case(kb)));
+            if all_rejected || now.saturating_duration_since(first) >= Duration::from_millis(4500) {
+                let (ev, kind) = if last_reject.contains("CTRL-EVENT-AUTH-REJECT") {
+                    ("AUTH-REJECT", "отказ аутентификации")
+                } else {
+                    ("ASSOC-REJECT", "отказ ассоциации")
+                };
+                let mut code = String::new();
+                if let Some(p) = last_reject.find("status_code=") {
+                    let c: String = last_reject[p + 12..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if !c.is_empty() {
+                        code = format!(", status_code={}", c);
+                    }
+                }
+                let to = if last_reject.contains("timeout") {
+                    ", timeout"
+                } else {
+                    ""
+                };
+                failure = Some(format!("{} ({}{}{})", kind, ev, code, to));
+                break;
+            }
+        }
+        // AP не подходит по параметрам защиты (skip RSN IE …): если после
+        // такой строки wpa_supplicant так и не начал аутентификацию или
+        // ассоциацию — стратегия не подходит, не ждём таймаута.
+        if let Some(pos) = log.rfind("skip RSN IE") {
+            let after = &log[pos..];
+            let tries_assoc = after.contains("Trying to")
+                || after.contains("Authenticate (")
+                || after.contains("Associated with")
+                || after.contains("CTRL-EVENT-AUTH-REJECT")
+                || after.contains("CTRL-EVENT-ASSOC-REJECT")
+                || after.contains("CTRL-EVENT-CONNECTED");
+            if tries_assoc {
+                last_skip = None;
+            } else {
+                let now = Instant::now();
+                match last_skip {
+                    Some((p, t)) if p == pos => {
+                        if now.saturating_duration_since(t) >= Duration::from_millis(2500) {
+                            let line = after.lines().next().unwrap_or("skip RSN IE").trim();
+                            let why = line
+                                .split("skip RSN IE")
+                                .nth(1)
+                                .unwrap_or("")
+                                .trim()
+                                .trim_start_matches('-')
+                                .trim();
+                            let txt = if why.is_empty() {
+                                "не подходит защита (skip RSN IE)".to_string()
+                            } else {
+                                format!("не подходит защита (skip RSN IE — {})", clip_chars(why, 60))
+                            };
+                            failure = Some(txt);
+                            break;
+                        }
+                    }
+                    _ => last_skip = Some((pos, now)),
+                }
+            }
+        }
+        if start.elapsed() >= limit {
+            break;
+        }
+    }
+    if connected {
+        return AttemptOutcome::Connected(child);
+    }
+    let exited_early = exited.is_some();
+    let status_now = if exited_early {
+        last_status.clone()
+    } else {
+        wpa_status(name)
+    };
+    let wpa_scan = if exited_early {
+        String::new()
+    } else {
+        cmd_text(WPA_CLI, &["-i", name, "-p", WPA_CTRL_DIR, "scan_results"])
+    };
+    // Останавливаем демон (SIGTERM, затем SIGKILL), чтобы стек stdio сбросил
+    // лог на диск; при раннем выходе он уже завершился.
+    if !exited_early {
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        let mut done = false;
+        for _ in 0..10 {
+            if let Ok(Some(_)) = child.try_wait() {
+                done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !done {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    let log = read_lossy("/tmp/wpa.log");
+    let reason = if wrong_key {
+        "неверный пароль".to_string()
+    } else if let Some(f) = failure {
+        f
+    } else if let Some(st) = exited.as_ref() {
+        let code = st
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        format!("wpa_supplicant завершился (код {})", code)
+    } else {
+        let secs = (start.elapsed().as_millis() + 999) / 1000;
+        format!("за {} с соединение не установлено", secs.max(1))
+    };
+    let f = fail(reason, status_now, log, wpa_scan);
+    if wrong_key {
+        AttemptOutcome::WrongPassword(f)
+    } else {
+        AttemptOutcome::Failed(f)
+    }
+}
+
 pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
     let ssid = ssid.trim();
     if ssid.is_empty() {
@@ -850,7 +1298,7 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
     }
     let _ = fs::create_dir_all(WPA_CTRL_DIR);
     // Сначала останавливаем прежний демон и поднимаем интерфейс, затем сканируем:
-    // так мы узнаём частоту (scan_freq) и BSSID выбранной сети.
+    // узнаём частоты и BSSID всех точек доступа выбранной сети (2,4 и 5 ГГц).
     wifi_disconnect(name);
     let _ = run(&["ifconfig", name, "up"]);
     let _ = Command::new(IW)
@@ -860,7 +1308,7 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
     std::thread::sleep(Duration::from_millis(300));
 
     let target_bytes = ssid.as_bytes().to_vec();
-    let mut found: Option<WifiBss> = None;
+    let mut found_list: Vec<WifiBss> = Vec::new();
     let mut scan_err = String::new();
     match iw_scan_bss(name) {
         Ok(list) => {
@@ -868,23 +1316,23 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
                 // SSID из iw scan может быть экранирован (\xNN — кириллица и
                 // т. п.); сверяем и байты, и декодированную строку.
                 if b.ssid_bytes == target_bytes || b.ssid == ssid {
-                    if found
-                        .as_ref()
-                        .map(|f: &WifiBss| b.signal > f.signal)
-                        .unwrap_or(true)
-                    {
-                        found = Some(b);
-                    }
+                    found_list.push(b);
                 }
             }
         }
         Err(e) => scan_err = e,
     }
+    found_list.sort_by(|a, b| b.signal.cmp(&a.signal));
+    let found = found_list.first().cloned();
     let scan_note = if let Some(b) = &found {
-        format!(
+        let mut s = format!(
             "сеть найдена: {} МГц, {} дБм, bssid {}",
             b.freq, b.signal, b.bssid
-        )
+        );
+        if found_list.len() > 1 {
+            s.push_str(&format!(" (точек SSID: {})", found_list.len()));
+        }
+        s
     } else if !scan_err.is_empty() {
         format!("сканирование: {}", scan_err)
     } else {
@@ -898,199 +1346,145 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
     for b in &ssid_bytes {
         ssid_hex.push_str(&format!("{:02x}", b));
     }
+    // Частоты всех найденных BSS этой сети и их BSSID (для контроля перебора).
+    let mut freqs: Vec<u32> = Vec::new();
+    for b in &found_list {
+        if b.freq > 0 && !freqs.contains(&b.freq) {
+            freqs.push(b.freq);
+        }
+    }
+    let known_bssids: Vec<String> = found_list
+        .iter()
+        .filter(|b| !b.bssid.is_empty())
+        .map(|b| b.bssid.to_ascii_lowercase())
+        .collect();
+    let strategies = wifi_strategies(&found_list, pass);
 
-    let mut cfg = format!(
-        "ctrl_interface={}\ncountry=RU\nap_scan=1\n\nnetwork={{\n",
-        WPA_CTRL_DIR
-    );
-    // ssid в hex — не зависит от экранирования кавычек и не-ASCII символов.
-    cfg.push_str(&format!("    ssid={}\n", ssid_hex));
-    if pass.is_empty() {
-        cfg.push_str("    key_mgmt=NONE\n");
-    } else {
-        // Тип защиты берём из RSN-сведений найденной сети: для WPA3-SAE нужен
-        // key_mgmt=SAE и обязательный PMF (ieee80211w=2), для WPA2 — WPA-PSK.
-        let (km, pmf): (&str, Option<u8>) = match &found {
-            Some(b) if b.has_sae && !b.has_psk => ("SAE", Some(2)),
-            Some(b) if b.has_psk => ("WPA-PSK", None),
-            Some(b) if b.has_sae => ("WPA-PSK SAE", Some(2)),
-            Some(_) => ("WPA-PSK SAE", None),
-            None => ("WPA-PSK SAE", Some(1)),
-        };
-        cfg.push_str(&format!(
-            "    psk=\"{}\"\n    key_mgmt={}\n",
-            wpa_escape(pass), km
-        ));
-        if let Some(m) = pmf {
-            cfg.push_str(&format!("    ieee80211w={}\n", m));
+    let total_start = Instant::now();
+    const TOTAL_MS: u64 = 40_000;
+    let mut attempts: Vec<String> = Vec::new();
+    let mut last_fail: Option<AttemptFail> = None;
+    for (idx, st) in strategies.iter().enumerate() {
+        let left = TOTAL_MS.saturating_sub(total_start.elapsed().as_millis() as u64);
+        if idx > 0 {
+            if left < 3000 {
+                break;
+            }
+            // Даём драйверу мгновение после остановки предыдущего демона.
+            std::thread::sleep(Duration::from_millis(200));
         }
-    }
-    // scan_ssid=1 — искать и скрытые сети (probe-запросы с нужным SSID).
-    cfg.push_str("    scan_ssid=1\n");
-    if let Some(b) = &found {
-        if b.freq > 0 {
-            cfg.push_str(&format!("    scan_freq={}\n", b.freq));
+        let base_ms = if found.is_none() { 18_000 } else { 15_000 };
+        let attempt_ms = base_ms.min(left.max(3000));
+        let t0 = Instant::now();
+        match run_wifi_attempt(name, &ssid_hex, st, pass, &freqs, &known_bssids, attempt_ms) {
+            AttemptOutcome::Connected(mut child) => {
+                // Соединение установлено: демон продолжает работать, забираем
+                // его в фоновый поток, чтобы процесс не остался зомби при выходе.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                let (ok, out) = run_udhcpc(name);
+                if ok {
+                    let iface = read_iface(name);
+                    return (true, format!("Wi-Fi «{}» подключена, IP {}", ssid, iface.ip));
+                }
+                return (
+                    false,
+                    format!(
+                        "Wi-Fi «{}»: сеть найдена, но DHCP не выдал адрес ({})",
+                        ssid,
+                        tail_line(&out)
+                    ),
+                );
+            }
+            AttemptOutcome::WrongPassword(f) => {
+                attempts.push(format!(
+                    "{}: неверный пароль ({:.1} с)",
+                    st.label,
+                    t0.elapsed().as_secs_f32()
+                ));
+                last_fail = Some(f);
+                break;
+            }
+            AttemptOutcome::Failed(f) => {
+                let secs = t0.elapsed().as_secs_f32();
+                let mut line = format!("{}: {} ({:.1} с)", st.label, f.reason, secs);
+                let tail = wifi_log_tail(&f.log, name, 2);
+                if !tail.is_empty() {
+                    line.push_str(&format!("\n    {}", clip_chars(&tail.join(" | "), 180)));
+                }
+                attempts.push(line);
+                last_fail = Some(f);
+            }
         }
-        if !b.bssid.is_empty() {
-            cfg.push_str(&format!("    bssid={}\n", b.bssid));
-        }
-    }
-    cfg.push_str("}\n");
-    if let Err(e) = fs::write("/tmp/wpa.conf", cfg) {
-        return (false, format!("Не удалось записать конфиг wpa_supplicant: {}", e));
     }
 
-    // В сборке wpa_supplicant без CONFIG_DEBUG_FILE нет опции -f, поэтому
-    // запускаем его в фоне (без -B) и перенаправляем stdout/stderr в /tmp/wpa.log.
-    let log_file = match fs::File::create("/tmp/wpa.log") {
-        Ok(f) => f,
-        Err(e) => return (false, format!("не удалось создать /tmp/wpa.log: {}", e)),
-    };
-    let log_err = match log_file.try_clone() {
-        Ok(f) => f,
-        Err(e) => return (false, format!("не удалось открыть лог wpa_supplicant: {}", e)),
-    };
-    let mut child = match Command::new(WPA_SUPPLICANT)
-        .args(["-i", name, "-c", "/tmp/wpa.conf", "-D", "nl80211", "-d"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err))
-        .env("PATH", PATH_ENV)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return (false, format!("wpa_supplicant не запустился: {}", e)),
-    };
-    let _ = fs::write("/tmp/wpa.pid", format!("{}\n", child.id()));
-    // Ждём ассоциации до 30 секунд (запас для 5 ГГц и медленных сканов): состояние спрашиваем у wpa_cli
-    // (не зависит от буферизации лог-файла), плюс проверяем сам лог.
-    let mut connected = false;
-    let mut last_status = String::new();
-    let mut exited: Option<std::process::ExitStatus> = None;
-    let mut exited_early = false;
-    for _ in 0..60 {
-        std::thread::sleep(Duration::from_millis(500));
-        last_status = wpa_status(name);
-        if last_status.contains("wpa_state=COMPLETED") {
-            connected = true;
-            break;
-        }
-        let log = read_lossy("/tmp/wpa.log");
-        if log.contains("CTRL-EVENT-CONNECTED") {
-            connected = true;
-            break;
-        }
-        if let Ok(Some(st)) = child.try_wait() {
-            exited = Some(st);
-            exited_early = true;
-            break;
-        }
-    }
-    if !connected && !exited_early {
-        last_status = wpa_status(name);
-        if last_status.contains("wpa_state=COMPLETED") {
-            connected = true;
-        }
-    }
-    if !connected {
-        let diag_status = last_status.clone();
-        // Снимок scan_results от wpa_supplicant, пока демон ещё жив.
-        let mut wpa_scan_txt = String::new();
-        if !exited_early {
-            wpa_scan_txt = cmd_text(
-                WPA_CLI,
-                &["-i", name, "-p", WPA_CTRL_DIR, "scan_results"],
-            );
-        }
-        // Если демон ещё жив — останавливаем его (SIGTERM, затем SIGKILL),
-        // чтобы стек stdio сбросил лог на диск. Это не аварийное завершение,
-        // поэтому не пишем «wpa_supplicant завершился (код 0)».
-        if !exited_early {
-            unsafe {
-                libc::kill(child.id() as i32, libc::SIGTERM);
-            }
-            for _ in 0..10 {
-                if let Ok(Some(st)) = child.try_wait() {
-                    exited = Some(st);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if exited.is_none() {
-                let _ = child.kill();
-                if let Ok(st) = child.wait() {
-                    exited = Some(st);
-                }
-            }
-        }
-        let log = read_lossy("/tmp/wpa.log");
-        let mut parts: Vec<String> = Vec::new();
-        if exited_early {
-            let code = exited
-                .as_ref()
-                .and_then(|st| st.code())
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".to_string());
-            parts.push(format!("wpa_supplicant завершился (код {})", code));
-        } else {
-            parts.push("за 30 с соединение не установлено".to_string());
-        }
-        if let Some(l) = diag_status.lines().find(|l| l.starts_with("wpa_state=")) {
-            parts.push(l.trim().to_string());
-        } else if !diag_status.trim().is_empty()
-            && !diag_status.starts_with("Failed to connect to non-global")
-        {
-            if let Some(l) = diag_status.lines().last() {
-                let t = l.trim();
-                if !t.is_empty() {
-                    parts.push(t.to_string());
-                }
-            }
-        }
-        let tail = wifi_log_tail(&log, name, 2);
-        if !tail.is_empty() {
-            parts.push(tail.join(" | "));
-        }
-        let mut diag = parts.join("; ");
-        if diag.chars().count() > 240 {
-            diag = diag.chars().take(240).collect::<String>() + "…";
-        }
-        let saved = save_wifi_report(name, ssid, &diag, &diag_status, &scan_note, &wpa_scan_txt);
-        if let Some(p) = saved.first() {
-            diag.push_str(&format!(" [отчёт: {}]", p));
-        }
-        wifi_disconnect(name);
-        return (
-            false,
-            format!("Не удалось подключиться к «{}»: {}", ssid, diag),
-        );
-    }
-    // Соединение установлено: демон продолжает работать, забираем его в
-    // фоновый поток, чтобы процесс не остался зомби при выходе.
-    std::thread::spawn(move || {
-        let _ = child.wait();
+    let f = last_fail.unwrap_or_else(|| AttemptFail {
+        reason: "нет доступных стратегий подключения".to_string(),
+        status: String::new(),
+        log: String::new(),
+        wpa_scan: String::new(),
     });
-    let (ok, out) = run_udhcpc(name);
-    if ok {
-        let iface = read_iface(name);
-        (true, format!("Wi-Fi «{}» подключена, IP {}", ssid, iface.ip))
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(f.reason.clone());
+    if let Some(l) = f.status.lines().find(|l| l.starts_with("wpa_state=")) {
+        parts.push(l.trim().to_string());
+    } else if !f.status.trim().is_empty() && !f.status.starts_with("Failed to connect to non-global")
+    {
+        if let Some(l) = f.status.lines().last() {
+            let t = l.trim();
+            if !t.is_empty() {
+                parts.push(t.to_string());
+            }
+        }
+    }
+    let tail = wifi_log_tail(&f.log, name, 2);
+    if !tail.is_empty() {
+        parts.push(tail.join(" | "));
+    }
+    let mut diag = parts.join("; ");
+    if diag.chars().count() > 240 {
+        diag = clip_chars(&diag, 240);
+    }
+    let saved = save_wifi_report(
+        name,
+        ssid,
+        &diag,
+        &f.status,
+        &scan_note,
+        &f.wpa_scan,
+        &attempts,
+    );
+    if let Some(p) = saved.first() {
+        diag.push_str(&format!(" [отчёт: {}]", p));
+    }
+    wifi_disconnect(name);
+    (false, format!("Не удалось подключиться к «{}»: {}", ssid, diag))
+}
+
+fn wpa_pid_alive(pid: i32) -> bool {
+    if let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", pid)) {
+        comm.trim() == "wpa_supplicant" && unsafe { libc::kill(pid, 0) } == 0
     } else {
-        (
-            false,
-            format!(
-                "Wi-Fi «{}»: сеть найдена, но DHCP не выдал адрес ({})",
-                ssid,
-                tail_line(&out)
-            ),
-        )
+        false
     }
 }
 
 pub fn wifi_disconnect(name: &str) {
     if let Ok(pid_s) = fs::read_to_string("/tmp/wpa.pid") {
         if let Ok(pid) = pid_s.trim().parse::<i32>() {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
+            if wpa_pid_alive(pid) {
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+                // Ждём завершения прежнего демона, чтобы новый не столкнулся
+                // с ним за интерфейс и control-сокет.
+                for _ in 0..20 {
+                    if !wpa_pid_alive(pid) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }
