@@ -1,0 +1,11 @@
+pub mod browser;
+pub mod compat;
+pub mod files;
+pub mod installer;
+pub mod minecraft;
+pub mod net;
+pub mod notepad;
+pub mod settings;
+pub mod taskmgr;
+pub mod updater;
+pub mod wine;

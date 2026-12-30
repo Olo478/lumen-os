@@ -1,0 +1,14 @@
+[package]
+name = "lumen-shell"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "lumen-shell"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+lumen-ui = { path = "../lumen-ui" }
+serde_json = "1"
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
