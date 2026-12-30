@@ -589,6 +589,11 @@ fn wifi_log_tail(log: &str, iface: &str, max: usize) -> Vec<String> {
             || low.contains("unsubscribe mgmt frames")
             || low.contains("stop p2p device")
             || low.contains("delete p2p device")
+            // «Игнор-лист» BSSID (Added/Removed BSSID … ignore list …) — служебный
+            // механизм повторов ассоциации, а не причина отказа.
+            || low.contains("ignore list")
+            // Наши же вызовы wpa_cli (status/scan_results) тоже пишутся в лог.
+            || low.contains("control interface")
     };
     let interesting = |l: &str| -> bool {
         let low = l.to_lowercase();
@@ -609,11 +614,23 @@ fn wifi_log_tail(log: &str, iface: &str, max: usize) -> Vec<String> {
                 || low.contains("error"))
     };
     let clip = |l: &str| -> String {
-        if l.chars().count() > 90 {
-            l.chars().take(90).collect::<String>() + "…"
-        } else {
-            l.to_string()
+        if l.chars().count() <= 90 {
+            return l.to_string();
         }
+        // Длинную строку обрезаем так, чтобы не потерять «reason=…» в конце
+        // (например, CTRL-EVENT-SSID-TEMP-DISABLED … reason=WRONG_KEY).
+        if let Some(pos) = l.find("reason=") {
+            let tail = &l[pos..];
+            let tail_n = tail.chars().count();
+            if tail_n + 14 <= 90 {
+                let head_n = 90 - tail_n - 1;
+                let mut s: String = l.chars().take(head_n).collect();
+                s.push('…');
+                s.push_str(tail);
+                return s;
+            }
+        }
+        l.chars().take(90).collect::<String>() + "…"
     };
     let mut v: Vec<String> = log
         .lines()
@@ -629,12 +646,33 @@ fn wifi_log_tail(log: &str, iface: &str, max: usize) -> Vec<String> {
             .map(|l| clip(l))
             .collect();
     }
+    // В хвосте показываем в первую очередь строку с явной причиной отказа
+    // (reason=…, 4-Way Handshake failed, SSID-TEMP-DISABLED, reject, timed out):
+    // после нескольких повторов причина уходит в начало лога, а в конце
+    // остаются строки вроде «Postpone network selection…».
+    let is_cause = |l: &str| -> bool {
+        let low = l.to_lowercase();
+        low.contains("reason=")
+            || low.contains("4-way")
+            || low.contains("handshake failed")
+            || low.contains("ssid-temp-disabled")
+            || low.contains("assoc-reject")
+            || low.contains("auth-reject")
+            || low.contains("timed out")
+            || low.contains("no suitable network")
+    };
+    let cause = v.iter().rev().find(|l| is_cause(l)).cloned();
     let len = v.len();
-    if len > max {
-        v.split_off(len - max)
-    } else {
-        v
+    let mut tail: Vec<String> = if len > max { v.split_off(len - max) } else { v };
+    if let Some(c) = cause {
+        if !tail.iter().any(|x| x == &c) {
+            if tail.len() >= max && max > 0 {
+                tail.remove(0);
+            }
+            tail.insert(0, c);
+        }
     }
+    tail
 }
 
 fn cmd_text(prog: &str, args: &[&str]) -> String {
