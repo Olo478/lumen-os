@@ -58,26 +58,38 @@ fn escape_html(s: &str) -> String {
 fn fetch_url(url: &str) -> FetchResult {
     let marker = "\n__LUMEN_META_7f3a__\t";
     let fmt = format!("{marker}%{{http_code}}\t%{{content_type}}\t%{{url_effective}}");
-    let out = Command::new(CURL)
-        .args([
-            "-sS",
-            "-L",
-            "--max-time",
-            "25",
-            "--max-filesize",
-            "5000000",
-            "--compressed",
-            "-A",
-            "Mozilla/5.0 (X11; Linux x86_64) LumenBrowser/1.0",
-            "--proto",
-            "=http,https",
-            "-w",
-            &fmt,
-            url,
-        ])
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", "/home/user")
-        .output();
+    let run_curl = || {
+        Command::new(CURL)
+            .args([
+                "-sS",
+                "-L",
+                "--max-time",
+                "25",
+                "--max-filesize",
+                "5000000",
+                "--compressed",
+                "-A",
+                "Mozilla/5.0 (X11; Linux x86_64) LumenBrowser/1.0",
+                "--proto",
+                "=http,https",
+                "-w",
+                &fmt,
+                url,
+            ])
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", "/home/user")
+            .output()
+    };
+    let mut out = run_curl();
+    if let Ok(o) = &out {
+        if !o.status.success() && matches!(o.status.code(), Some(35) | Some(60)) {
+            // «certificate is not yet valid» / «expired»: обычно виноваты сбитые
+            // часы (RTC). Синхронизируем время и один раз повторяем запрос.
+            if crate::timesync::sync(true, Some(url)) {
+                out = run_curl();
+            }
+        }
+    }
     match out {
         Err(e) => FetchResult {
             status: 0,

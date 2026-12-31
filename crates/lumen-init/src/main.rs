@@ -6,7 +6,7 @@ use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|_| CString::new("").unwrap())
@@ -329,6 +329,51 @@ fn is_wireless_iface(name: &str) -> bool {
         || Path::new(&format!("/sys/class/net/{}/phy80211", name)).exists()
 }
 
+/// Сбитые часы (например, севшая батарейка CMOS) мешают HTTPS: OpenSSL пишет
+/// «certificate is not yet valid (9)». Если время раньше 2026 года, после
+/// получения адреса по DHCP синхронизируем его через busybox ntpd.
+fn sync_clock_if_behind() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now >= 1_767_225_600 {
+        return;
+    }
+    log("clock: время раньше 2026 года — синхронизация по NTP");
+    let _ = std::process::Command::new("/bin/busybox")
+        .args([
+            "timeout",
+            "8",
+            "/bin/busybox",
+            "ntpd",
+            "-q",
+            "-n",
+            "-p",
+            "0.pool.ntp.org",
+            "-p",
+            "1.pool.ntp.org",
+            "-p",
+            "2.pool.ntp.org",
+            "-p",
+            "3.pool.ntp.org",
+        ])
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let now2 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now2 >= 1_767_225_600 {
+        log(&format!("clock: время синхронизировано (unix {})", now2));
+    } else {
+        log("clock: синхронизировать время не удалось");
+    }
+}
+
 /// Проводные интерфейсы при загрузке: поднимаем линк и получаем адрес по DHCP
 /// через busybox udhcpc. Wi-Fi не трогаем — его настраивает приложение «Настройки».
 fn setup_wired_network() {
@@ -347,6 +392,7 @@ fn setup_wired_network() {
     }
     names.sort();
     let mut wired = 0;
+    let mut any_ok = false;
     for name in names {
         if is_wireless_iface(&name) {
             continue;
@@ -401,6 +447,7 @@ fn setup_wired_network() {
             }
         }
         if ok {
+            any_ok = true;
             let ip = std::process::Command::new("/bin/busybox")
                 .args(["ip", "-4", "-o", "addr", "show", "dev", &name])
                 .output()
@@ -417,6 +464,9 @@ fn setup_wired_network() {
     }
     if wired == 0 {
         log("network: проводных интерфейсов не найдено");
+    }
+    if any_ok {
+        sync_clock_if_behind();
     }
 }
 

@@ -7,6 +7,7 @@ mod fonts;
 mod icons;
 mod keys;
 mod theme;
+mod timesync;
 mod ui;
 mod wallpaper;
 

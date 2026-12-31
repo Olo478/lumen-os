@@ -1591,6 +1591,11 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
                 });
                 let (ok, out) = run_udhcpc(name);
                 if ok {
+                    // Сбитые часы RTC мешают HTTPS (сертификат «ещё не действует»,
+                    // curl код 60): синхронизируем время в фоне, не задерживая ответ.
+                    std::thread::spawn(|| {
+                        let _ = crate::timesync::sync(false, None);
+                    });
                     let iface = read_iface(name);
                     return (true, format!("Wi-Fi «{}» подключена, IP {}", ssid, iface.ip));
                 }

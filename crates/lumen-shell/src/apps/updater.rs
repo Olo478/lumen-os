@@ -168,7 +168,7 @@ fn curl_hint(code: i32) -> &'static str {
         6 => " — DNS-имя не найдено; проверьте DNS в «Настройки → Сеть»",
         7 => " — не удалось подключиться к серверу",
         28 => " — истекло время ожидания",
-        35 | 60 => " — ошибка TLS/сертификата",
+        35 | 60 => " — ошибка TLS/сертификата (проверьте дату и время)",
         47 => " — слишком много перенаправлений",
         63 => " — файл больше допустимого размера",
         _ => "",
@@ -284,24 +284,36 @@ fn fetch_manifest(url: &str) -> Result<UpdateInfo, String> {
         return Err("Адрес сервера должен начинаться с http:// или https://".to_string());
     }
     let fmt = format!("{MARK}%{{http_code}}\t%{{url_effective}}");
-    let out = curl_cmd()
-        .args([
-            "-sS",
-            "-L",
-            "--max-time",
-            "20",
-            "--max-filesize",
-            "262144",
-            "--compressed",
-            "-A",
-            USER_AGENT,
-            "--proto",
-            "=http,https",
-            "-w",
-            &fmt,
-            url,
-        ])
-        .output();
+    let run_curl = || {
+        curl_cmd()
+            .args([
+                "-sS",
+                "-L",
+                "--max-time",
+                "20",
+                "--max-filesize",
+                "262144",
+                "--compressed",
+                "-A",
+                USER_AGENT,
+                "--proto",
+                "=http,https",
+                "-w",
+                &fmt,
+                url,
+            ])
+            .output()
+    };
+    let mut out = run_curl();
+    if let Ok(o) = &out {
+        if !o.status.success() && matches!(o.status.code(), Some(35) | Some(60)) {
+            // Похоже на сбитые часы («certificate is not yet valid»): синхронизируем
+            // время и повторяем запрос манифеста один раз.
+            if crate::timesync::sync(true, Some(url)) {
+                out = run_curl();
+            }
+        }
+    }
     let out = match out {
         Ok(o) => o,
         Err(e) => return Err(format!("curl не запустился: {}", e)),
@@ -487,25 +499,36 @@ fn download_package(url: &str, out_part: &str) -> Result<u64, String> {
     let _ = fs::remove_file(out_part);
     let fmt = format!("{MARK}%{{http_code}}");
     let max_fs = (MAX_PKG_SIZE + 1).to_string();
-    let out = curl_cmd()
-        .args([
-            "-sS",
-            "-L",
-            "--max-time",
-            "600",
-            "--max-filesize",
-            &max_fs,
-            "--proto",
-            "=http,https",
-            "-A",
-            USER_AGENT,
-            "-o",
-            out_part,
-            "-w",
-            &fmt,
-            url,
-        ])
-        .output();
+    let run_curl = || {
+        curl_cmd()
+            .args([
+                "-sS",
+                "-L",
+                "--max-time",
+                "600",
+                "--max-filesize",
+                &max_fs,
+                "--proto",
+                "=http,https",
+                "-A",
+                USER_AGENT,
+                "-o",
+                out_part,
+                "-w",
+                &fmt,
+                url,
+            ])
+            .output()
+    };
+    let mut out = run_curl();
+    if let Ok(o) = &out {
+        if !o.status.success() && matches!(o.status.code(), Some(35) | Some(60)) {
+            if crate::timesync::sync(true, Some(url)) {
+                let _ = fs::remove_file(out_part);
+                out = run_curl();
+            }
+        }
+    }
     let out = match out {
         Ok(o) => o,
         Err(e) => return Err(format!("curl не запустился: {}", e)),
