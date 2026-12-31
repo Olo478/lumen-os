@@ -8,10 +8,12 @@ use lumen_ui::{Canvas, InputEvent, Rect};
 use crate::apps::browser::BrowserApp;
 use crate::apps::compat::CompatApp;
 use crate::apps::files::{FilesAction, FilesApp};
+use crate::apps::graphics::GraphicsApp;
 use crate::apps::installer::InstallerApp;
 use crate::apps::minecraft::McApp;
 use crate::apps::notepad::NotepadApp;
 use crate::apps::settings::SettingsApp;
+use crate::apps::steam::SteamApp;
 use crate::apps::taskmgr::{self, TaskMgrApp};
 use crate::apps::updater::UpdateApp;
 use crate::apps::wine::WineApp;
@@ -37,7 +39,9 @@ pub enum AppId {
     Notepad,
     Minecraft,
     Browser,
+    Steam,
     Tasks,
+    Graphics,
     Compat,
     Settings,
     Updates,
@@ -46,12 +50,14 @@ pub enum AppId {
 }
 
 /// Слоты дока: приложения, последний слот — Launchpad.
-const DOCK_ORDER: [Option<AppId>; 10] = [
+const DOCK_ORDER: [Option<AppId>; 12] = [
     Some(AppId::Files),
     Some(AppId::Notepad),
     Some(AppId::Minecraft),
     Some(AppId::Browser),
+    Some(AppId::Steam),
     Some(AppId::Tasks),
+    Some(AppId::Graphics),
     Some(AppId::Compat),
     Some(AppId::Settings),
     Some(AppId::Updates),
@@ -65,7 +71,9 @@ pub fn app_name(id: AppId) -> &'static str {
         AppId::Notepad => "Блокнот",
         AppId::Minecraft => "Minecraft",
         AppId::Browser => "Браузер",
+        AppId::Steam => "Steam",
         AppId::Tasks => "Диспетчер задач",
+        AppId::Graphics => "Графика",
         AppId::Compat => "Совместимость",
         AppId::Settings => "Настройки",
         AppId::Updates => "Обновления",
@@ -79,8 +87,10 @@ pub fn app_desc(id: AppId) -> &'static str {
         AppId::Files => "Пакеты, документы, диски",
         AppId::Notepad => "Текст, заметки, правки",
         AppId::Minecraft => "Запуск Java-версии",
-        AppId::Browser => "Сайты, ссылки и HTML",
+        AppId::Browser => "Сайты, HTML, JS, WebGL",
+        AppId::Steam => "Игровой лаунчер (Wine)",
         AppId::Tasks => "Процессы, ЦП, память",
+        AppId::Graphics => "OpenGL, Vulkan, WebGL",
         AppId::Compat => "Пакеты .deb и .exe",
         AppId::Settings => "Сеть, Wi-Fi, обои",
         AppId::Updates => "Центр обновлений Lumen OS",
@@ -95,7 +105,9 @@ pub fn draw_app_icon(c: &mut Canvas, id: AppId, cx: f32, cy: f32, s: f32) {
         AppId::Notepad => icons::notepad_icon(c, cx, cy, s * 0.68),
         AppId::Minecraft => icons::minecraft_icon(c, cx, cy, s * 0.74),
         AppId::Browser => icons::browser_icon(c, cx, cy, s),
+        AppId::Steam => icons::steam_icon(c, cx, cy, s),
         AppId::Tasks => icons::tasks_icon(c, cx, cy, s),
+        AppId::Graphics => icons::graphics_icon(c, cx, cy, s),
         AppId::Compat => icons::compat_icon(c, cx, cy, s),
         AppId::Settings => icons::settings_icon(c, cx, cy, s),
         AppId::Updates => icons::update_icon(c, cx, cy, s),
@@ -109,7 +121,9 @@ pub enum AppState {
     Notepad(NotepadApp),
     Minecraft(McApp),
     Browser(BrowserApp),
+    Steam(SteamApp),
     Tasks(TaskMgrApp),
+    Graphics(GraphicsApp),
     Compat(CompatApp),
     Settings(SettingsApp),
     Updates(UpdateApp),
@@ -145,7 +159,9 @@ impl Win {
             AppState::Notepad(n) => n.title(),
             AppState::Minecraft(_) => "Minecraft Launcher".to_string(),
             AppState::Browser(b) => b.title(),
+            AppState::Steam(s) => s.title(),
             AppState::Tasks(_) => "Диспетчер задач".to_string(),
+            AppState::Graphics(g) => g.title(),
             AppState::Compat(c) => c.title(),
             AppState::Settings(_) => "Настройки".to_string(),
             AppState::Updates(_) => "Центр обновлений".to_string(),
@@ -415,7 +431,9 @@ impl Desktop {
             AppId::Notepad => (800, 560),
             AppId::Minecraft => (860, 580),
             AppId::Browser => (900, 620),
+            AppId::Steam => (980, 680),
             AppId::Tasks => (860, 600),
+            AppId::Graphics => (880, 620),
             AppId::Compat => (880, 580),
             AppId::Settings => (920, 620),
             AppId::Updates => (880, 620),
@@ -501,7 +519,9 @@ impl Desktop {
             AppId::Notepad => AppState::Notepad(NotepadApp::new()),
             AppId::Minecraft => AppState::Minecraft(McApp::new()),
             AppId::Browser => AppState::Browser(BrowserApp::new()),
+            AppId::Steam => AppState::Steam(SteamApp::new()),
             AppId::Tasks => AppState::Tasks(TaskMgrApp::new()),
+            AppId::Graphics => AppState::Graphics(GraphicsApp::new()),
             AppId::Compat => AppState::Compat(CompatApp::new()),
             AppId::Settings => AppState::Settings(SettingsApp::new(self.wallpaper)),
             AppId::Updates => AppState::Updates(UpdateApp::new()),
@@ -988,7 +1008,14 @@ impl Desktop {
                 AppState::Notepad(a) => a.on_key(&ev, body, &self.fonts),
                 AppState::Minecraft(a) => a.on_key(&ev, body, &self.fonts),
                 AppState::Browser(a) => a.on_key(&ev, body),
+                AppState::Steam(a) => {
+                    a.on_key(&ev, body);
+                    if let Some(p) = a.wine_request.take() {
+                        wine_req = Some(p);
+                    }
+                }
                 AppState::Tasks(a) => a.on_key(&ev, body),
+                AppState::Graphics(a) => a.on_key(&ev, body),
                 AppState::Compat(a) => {
                     a.on_key(&ev, body);
                     if let Some(p) = a.wine_request.take() {
@@ -1309,7 +1336,14 @@ impl Desktop {
                 AppState::Notepad(a) => a.on_click(x, y, body, &self.fonts),
                 AppState::Minecraft(a) => a.on_click(x, y, body, &self.fonts),
                 AppState::Browser(a) => a.on_click(x, y, body, &self.fonts),
+                AppState::Steam(a) => {
+                    a.on_click(x, y, body, &self.fonts);
+                    if let Some(p) = a.wine_request.take() {
+                        wine_req = Some(p);
+                    }
+                }
                 AppState::Tasks(a) => a.on_click(x, y, body, double),
+                AppState::Graphics(a) => a.on_click(x, y, body, &self.fonts),
                 AppState::Compat(a) => {
                     a.on_click(x, y, body);
                     if let Some(p) = a.wine_request.take() {
@@ -1376,7 +1410,9 @@ impl Desktop {
                 AppState::Notepad(a) => a.on_wheel(delta, body, &self.fonts),
                 AppState::Minecraft(_) => {}
                 AppState::Browser(a) => a.on_wheel(delta, body),
+                AppState::Steam(a) => a.on_wheel(delta, body),
                 AppState::Tasks(a) => a.on_wheel(delta, body),
+                AppState::Graphics(_) => {}
                 AppState::Compat(a) => a.on_wheel(delta, body),
                 AppState::Settings(_) => {}
                 AppState::Updates(_) => {}
@@ -1409,6 +1445,11 @@ impl Desktop {
                         dirty = true;
                     }
                 }
+                AppState::Graphics(g) => {
+                    if g.poll() {
+                        dirty = true;
+                    }
+                }
                 AppState::Compat(c) => {
                     if c.poll() {
                         dirty = true;
@@ -1429,6 +1470,11 @@ impl Desktop {
                 }
                 AppState::Browser(b) => {
                     if b.poll() {
+                        dirty = true;
+                    }
+                }
+                AppState::Steam(s) => {
+                    if s.poll() {
                         dirty = true;
                     }
                 }
@@ -1904,7 +1950,9 @@ impl Desktop {
                 AppState::Notepad(a) => a.draw(&mut self.canvas, fonts, body, m, blink),
                 AppState::Minecraft(a) => a.draw(&mut self.canvas, fonts, body, m),
                 AppState::Browser(a) => a.draw(&mut self.canvas, fonts, body, m),
+                AppState::Steam(a) => a.draw(&mut self.canvas, fonts, body, m),
                 AppState::Tasks(a) => a.draw(&mut self.canvas, fonts, body, m),
+                AppState::Graphics(a) => a.draw(&mut self.canvas, fonts, body, m),
                 AppState::Compat(a) => a.draw(&mut self.canvas, fonts, body, m, true),
                 AppState::Settings(a) => a.draw(&mut self.canvas, fonts, body, m, blink),
                 AppState::Updates(a) => a.draw(&mut self.canvas, fonts, body, m, blink),

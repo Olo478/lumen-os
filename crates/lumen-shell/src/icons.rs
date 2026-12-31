@@ -520,3 +520,56 @@ pub fn installer_icon(c: &mut Canvas, cx: f32, cy: f32, s: f32) {
     c.round_rect(body, s * 0.06, 0x9DB8E8);
     c.circle((body.x as f32) + s * 0.58, (cy + s * 0.31), (s * 0.035).max(1.2), 0x6FE3B0);
 }
+
+pub fn graphics_icon(c: &mut Canvas, cx: f32, cy: f32, s: f32) {
+    // «Графика»: тёмная плитка, на ней цветной треугольник-призма (RGB).
+    tile(c, cx, cy, s, 0x122B4D);
+    // экран
+    let scr = lumen_ui::Rect::new((cx - s * 0.4) as i32, (cy - s * 0.32) as i32, (s * 0.8) as i32, (s * 0.52) as i32);
+    c.round_rect(scr, s * 0.08, 0x0C1E36);
+    // треугольник из трёх цветов
+    let a = (cx, cy - s * 0.24);
+    let b = (cx - s * 0.28, cy + s * 0.12);
+    let d = (cx + s * 0.28, cy + s * 0.12);
+    let mid = (cx, cy + s * 0.02);
+    fill_polygon(c, &[a, mid, (cx - s * 0.14, cy + s * 0.06)], 0xF07C7C);
+    fill_polygon(c, &[a, mid, (cx + s * 0.14, cy + s * 0.06)], 0x6FE3B0);
+    fill_polygon(c, &[mid, (cx - s * 0.14, cy + s * 0.06), b, d, (cx + s * 0.14, cy + s * 0.06)], 0x6D9EFF);
+    // подставка монитора
+    c.fill_rect((cx - s * 0.045) as i32, (cy + s * 0.2) as i32, (s * 0.09).max(2.0) as i32, (s * 0.12).max(2.0) as i32, 0x9DB8E8);
+    let base = lumen_ui::Rect::new((cx - s * 0.24) as i32, (cy + s * 0.32) as i32, (s * 0.48) as i32, (s * 0.06).max(2.0) as i32);
+    c.round_rect(base, s * 0.03, 0x9DB8E8);
+}
+
+pub fn steam_icon(c: &mut Canvas, cx: f32, cy: f32, s: f32) {
+    // «Steam»: тёмно-синяя плитка с белым «поршнем» (большой круг, рычаг, малый круг).
+    tile(c, cx, cy, s, 0x0B2538);
+    let white = 0xEAF4FF;
+    let bx = cx + s * 0.1;
+    let by = cy - s * 0.08;
+    let br = s * 0.3;
+    let sx = cx - s * 0.28;
+    let sy = cy + s * 0.3;
+    let sr = s * 0.13;
+    // рычаг
+    c.line(
+        (bx - br * 0.5) as i32,
+        (by + br * 0.5) as i32,
+        sx as i32,
+        sy as i32,
+        white,
+    );
+    c.line(
+        (bx - br * 0.5) as i32,
+        (by + br * 0.5) as i32 + 1,
+        sx as i32,
+        sy as i32 + 1,
+        white,
+    );
+    // большой круг
+    c.circle_stroke(bx, by, br, 2.2, white);
+    c.circle(bx, by, br * 0.42, white);
+    // малый круг
+    c.circle_stroke(sx, sy, sr, 2.0, white);
+    c.circle(sx, sy, sr * 0.45, white);
+}

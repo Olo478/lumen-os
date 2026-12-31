@@ -18,7 +18,17 @@ BRANCH = "v3.23"
 BASE = f"https://dl-cdn.alpinelinux.org/alpine/{BRANCH}"
 # Эти пакеты уже есть в образе (musl/busybox/libz) — не перезаписываем.
 SKIP = {"musl", "busybox", "busybox-binsh", "zlib"}
-ROOTS = ["wine", "xvfb"]
+# Графический стек: Vulkan loader (libvulkan.so.1), lavapipe (программный Vulkan),
+# mesa-dri-gallium + mesa-utils (glxinfo) и vulkan-tools (vulkaninfo) для проверки.
+ROOTS = [
+    "wine",
+    "xvfb",
+    "vulkan-loader",
+    "mesa-vulkan-swrast",
+    "mesa-dri-gallium",
+    "mesa-utils",
+    "vulkan-tools",
+]
 
 
 def load_index(repo):

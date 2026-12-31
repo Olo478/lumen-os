@@ -35,6 +35,10 @@ pub enum Block {
     Quote(Vec<Run>),
     Hr,
     Code(String),
+    /// Таблица: строки и ячейки (первая строка — заголовок).
+    Table(Vec<Vec<String>>),
+    /// Canvas-холст, нарисованный скриптом (canvas 2D или WebGL).
+    Canvas { id: String, w: i32, h: i32 },
 }
 
 #[derive(Debug)]
@@ -317,6 +321,7 @@ pub fn resolve_url(base: &str, href: &str) -> String {
         || lower.starts_with("https://")
         || lower.starts_with("lumen://")
         || lower.starts_with("file://")
+        || lower.starts_with("js:")
     {
         return href.to_string();
     }
@@ -401,6 +406,7 @@ struct Builder {
     code: Option<String>,
     skip: Option<String>,
     title: String,
+    table: Option<Vec<Vec<String>>>,
 }
 
 impl Builder {
@@ -413,6 +419,7 @@ impl Builder {
             code: None,
             skip: None,
             title: String::new(),
+            table: None,
         }
     }
 
@@ -519,7 +526,57 @@ impl Builder {
                     }
                     continue;
                 }
+                // Таблицы: собираем строки и ячейки, затем рисуем сеткой.
+                if self.table.is_some() || name == "table" {
+                    match name.as_str() {
+                        "table" => {
+                            if closing {
+                                let rows = self.table.take().unwrap_or_default();
+                                if !rows.is_empty() {
+                                    self.blocks.push(Block::Table(rows));
+                                }
+                            } else {
+                                self.flush();
+                                self.table = Some(Vec::new());
+                            }
+                        }
+                        "tr" => {
+                            if !closing {
+                                if let Some(rows) = self.table.as_mut() {
+                                    rows.push(Vec::new());
+                                }
+                            }
+                        }
+                        "td" | "th" => {
+                            if !closing {
+                                if let Some(rows) = self.table.as_mut() {
+                                    if rows.is_empty() {
+                                        rows.push(Vec::new());
+                                    }
+                                    rows.last_mut().unwrap().push(String::new());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match name.as_str() {
+                    "canvas" => {
+                        self.flush();
+                        if !closing {
+                            let id = decode_entities(&attr(&tag, "id").unwrap_or_default());
+                            let w = attr(&tag, "width")
+                                .and_then(|s| s.trim().parse::<i32>().ok())
+                                .unwrap_or(300)
+                                .clamp(16, 1200);
+                            let h = attr(&tag, "height")
+                                .and_then(|s| s.trim().parse::<i32>().ok())
+                                .unwrap_or(150)
+                                .clamp(16, 900);
+                            self.blocks.push(Block::Canvas { id: id.trim().to_string(), w, h });
+                        }
+                    }
                     "script" | "style" | "noscript" | "template" | "svg" | "iframe" => {
                         if !closing && !t.ends_with("/>") {
                             self.skip = Some(name);
@@ -624,6 +681,21 @@ impl Builder {
                 continue;
             }
             let text = decode_entities(&String::from_utf8_lossy(&b[i..j]));
+            if let Some(rows) = self.table.as_mut() {
+                if let Some(row) = rows.last_mut() {
+                    if let Some(cell) = row.last_mut() {
+                        let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !t.is_empty() {
+                            if !cell.is_empty() {
+                                cell.push(' ');
+                            }
+                            cell.push_str(&t);
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
             if in_title {
                 self.title.push_str(text.trim());
             } else if let Some((h, _)) = heading.as_mut() {
@@ -699,6 +771,12 @@ pub fn layout(html: &str, url: &str, fonts: &Fonts, width: i32) -> Page {
                 let nl = ((n + lines - 1) / lines).max(1) as i32;
                 y += nl * 20 + 28;
             }
+            Block::Table(rows) => {
+                y += rows.len() as i32 * 26 + 14;
+            }
+            Block::Canvas { w: _w, h, .. } => {
+                y += (*h).clamp(16, 700) + 14;
+            }
             Block::P(runs) | Block::Li(runs) | Block::Quote(runs) => {
                 let kind = match blk {
                     Block::P(_) => 0,
@@ -750,6 +828,9 @@ pub fn builtin_page(url: &str) -> Option<&'static str> {
         "" | "start" | "start/" | "home" => Some(START_PAGE),
         "guide" | "guide/" => Some(GUIDE_PAGE),
         "compat" | "compat/" => Some(COMPAT_PAGE),
+        "js" | "js/" => Some(JS_PAGE),
+        "webgl" | "webgl/" => Some(WEBGL_PAGE),
+        "ts" | "ts/" => Some(TS_PAGE),
         _ => None,
     }
 }
@@ -776,6 +857,8 @@ pub struct BrowserApp {
     loading: bool,
     fetch_rx: Option<Receiver<FetchResult>>,
     last_scroll_step: Instant,
+    /// Веб-рантайм страницы: DOM, JS, canvas 2D и WebGL.
+    web: Option<crate::apps::webjs::WebRt>,
 }
 
 impl BrowserApp {
@@ -800,9 +883,22 @@ impl BrowserApp {
             loading: false,
             fetch_rx: None,
             last_scroll_step: Instant::now(),
+            web: None,
         };
         app.go("lumen://start", true);
         app
+    }
+
+    /// Запускает веб-рантайм на текущем raw_html: DOM, скрипты, canvas.
+    fn reset_dom(&mut self) {
+        let mut rt = crate::apps::webjs::WebRt::new(&self.url);
+        rt.load(&self.raw_html);
+        self.raw_html = rt.serialize();
+        if !rt.notice.is_empty() {
+            self.notice = rt.notice.clone();
+        }
+        self.web = Some(rt);
+        self.page = None;
     }
 
     pub fn title(&self) -> String {
@@ -835,10 +931,12 @@ impl BrowserApp {
         self.can_forward = self.hist_idx + 1 < self.history.len();
         if let Some(html) = builtin_page(&u) {
             self.raw_html = html.to_string();
+            self.reset_dom();
         } else if let Some(path) = u.strip_prefix("file://") {
             match std::fs::read_to_string(path) {
                 Ok(s) => {
                     self.raw_html = s;
+                    self.reset_dom();
                 }
                 Err(e) => {
                     self.raw_html = format!(
@@ -846,11 +944,14 @@ impl BrowserApp {
                         path, e
                     );
                     self.notice = format!("Ошибка чтения {}", path);
+                    self.web = None;
                 }
             }
         } else if u.starts_with("http://") || u.starts_with("https://") {
+            self.web = None;
             self.start_fetch(&u);
         } else {
+            self.web = None;
             self.raw_html = format!(
                 "<h1>Неизвестный адрес</h1><p>Браузер открывает http://, https://, file:// и lumen:// — адрес <b>{}</b> не поддерживается.</p><p><a href=\"lumen://start\">Домашняя страница</a></p>",
                 escape_html(&u)
@@ -927,9 +1028,34 @@ impl BrowserApp {
         true
     }
 
-    /// Проверка готовности фоновой загрузки и шаг плавной прокрутки.
+    /// Проверка готовности фоновой загрузки, шаг плавной прокрутки и тик веб-рантайма.
     pub fn poll(&mut self) -> bool {
         let mut moved = self.smooth_scroll_step();
+        // Веб-рантайм: таймеры, requestAnimationFrame, обновление DOM.
+        let mut web_html: Option<String> = None;
+        let mut web_notice: Option<String> = None;
+        if let Some(rt) = self.web.as_mut() {
+            let now = rt.now_ms();
+            if rt.tick(now) {
+                moved = true;
+            }
+            if rt.dom.dirty {
+                rt.dom.dirty = false;
+                web_html = Some(rt.serialize());
+            }
+            if !rt.notice.is_empty() {
+                web_notice = Some(rt.notice.clone());
+            }
+        }
+        if let Some(h) = web_html {
+            self.raw_html = h;
+            self.page = None;
+        }
+        if let Some(n) = web_notice {
+            if self.notice != n {
+                self.notice = n;
+            }
+        }
         let res = {
             let Some(rx) = self.fetch_rx.as_ref() else {
                 return moved;
@@ -940,6 +1066,7 @@ impl BrowserApp {
                 Err(TryRecvError::Disconnected) => {
                     self.fetch_rx = None;
                     self.loading = false;
+                    self.web = None;
                     self.raw_html =
                         "<h1>Ошибка загрузки</h1><p>Поток загрузки завершился неожиданно.</p>"
                             .to_string();
@@ -966,6 +1093,7 @@ impl BrowserApp {
                 u
             );
             self.notice = format!("Ошибка: {}", err);
+            self.web = None;
             self.page = None;
             return;
         }
@@ -980,21 +1108,29 @@ impl BrowserApp {
         }
         let ct = res.content_type.to_lowercase();
         let looks_html = res.body.trim_start().starts_with('<');
-        self.raw_html = if ct.starts_with("text/plain")
-            || ct.starts_with("application/json")
-            || ct.contains("xml")
-        {
+        let is_plain = ct.starts_with("text/plain") || ct.starts_with("application/json") || ct.contains("xml");
+        let is_html = ct.starts_with("text/html") || ct.starts_with("application/xhtml") || ct.is_empty() || looks_html;
+        if is_html && !is_plain {
+            self.raw_html = res.body;
+            self.page = None;
+            if res.status >= 400 {
+                self.notice = format!("HTTP {} · {}", res.status, res.final_url);
+            } else {
+                self.notice.clear();
+            }
+            self.reset_dom();
+            if res.status >= 400 {
+                self.notice = format!("HTTP {} · {}", res.status, res.final_url);
+            }
+            return;
+        }
+        self.web = None;
+        self.raw_html = if is_plain {
             format!(
                 "<h1>{}</h1><pre>{}</pre>",
                 escape_html(&res.final_url),
                 escape_html(&res.body)
             )
-        } else if ct.starts_with("text/html")
-            || ct.starts_with("application/xhtml")
-            || ct.is_empty()
-            || looks_html
-        {
-            res.body
         } else {
             format!(
                 "<h1>Формат не поддерживается</h1><p>Сервер вернул <b>{}</b> для <b>{}</b>.</p><p>Браузер отображает только HTML и текстовые страницы.</p><p><a href=\"{}\">Повторить</a> · <a href=\"lumen://start\">Домашняя страница</a></p>",
@@ -1106,8 +1242,36 @@ impl BrowserApp {
             }
         }
         if let Some(url) = target {
-            self.go(&url, true);
+            if let Some(id) = url.strip_prefix("js:") {
+                if let Ok(node) = id.trim().parse::<usize>() {
+                    self.click_js_node(node);
+                }
+            } else {
+                self.go(&url, true);
+            }
         }
+    }
+
+    /// Клик по элементу DOM (кнопка, ссылка javascript:, чекбокс): обработчики и перерисовка.
+    fn click_js_node(&mut self, node: usize) {
+        let mut html: Option<String> = None;
+        let mut notice: Option<String> = None;
+        if let Some(rt) = self.web.as_mut() {
+            rt.click_node(node);
+            html = Some(rt.serialize());
+            if !rt.notice.is_empty() {
+                notice = Some(rt.notice.clone());
+            }
+        }
+        if let Some(h) = html {
+            self.raw_html = h;
+        }
+        if let Some(n) = notice {
+            if self.notice != n {
+                self.notice = n;
+            }
+        }
+        self.page = None;
     }
 
     pub fn on_key(&mut self, ev: &KeyEvent, _area: Rect) {
@@ -1270,6 +1434,7 @@ impl BrowserApp {
             Some(p) => p,
             None => return,
         };
+        let web = self.web.take();
         let text_w = (view.w - PAGE_PAD_X * 2).max(80);
         // ссылка под курсором (координаты страницы)
         let hover_link: Option<(i32, i32, i32, i32)> = match mouse {
@@ -1357,6 +1522,121 @@ impl BrowserApp {
                         }
                     }
                     y += bh + 8;
+                }
+                Block::Table(rows) => {
+                    let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+                    let row_h = 26;
+                    let nrows = rows.len() as i32;
+                    let bh = nrows * row_h;
+                    if ncols > 0 && y + bh > view.y && y < view.bottom() {
+                        let avail = text_w.max(120);
+                        let mut cols = vec![56i32; ncols];
+                        for row in rows {
+                            for (ci, cell) in row.iter().enumerate() {
+                                let w = fonts.f13.text_width(cell) + 18;
+                                if w > cols[ci] {
+                                    cols[ci] = w;
+                                }
+                            }
+                        }
+                        let total: i32 = cols.iter().sum();
+                        if total > avail {
+                            for cw in cols.iter_mut() {
+                                *cw = (*cw * avail / total).max(36);
+                            }
+                        }
+                        let totw: i32 = cols.iter().sum::<i32>().min(avail);
+                        for (ri, row) in rows.iter().enumerate() {
+                            let ry = y + ri as i32 * row_h;
+                            if ry + row_h <= view.y || ry >= view.bottom() {
+                                continue;
+                            }
+                            if ri % 2 == 0 || ri == 0 {
+                                let bg = if ri == 0 { 0x18243C } else { 0x121B2E };
+                                c.fill_rect_clip(view.x + PAGE_PAD_X, ry, totw, row_h, bg, view);
+                            }
+                            let mut rx = view.x + PAGE_PAD_X;
+                            for (ci, cell) in row.iter().enumerate() {
+                                if ci >= ncols {
+                                    break;
+                                }
+                                let cw = cols[ci];
+                                let cell_clip = Rect::new(rx + 6, ry, (cw - 10).max(8), row_h);
+                                let clip2 = Rect::new(cell_clip.x.max(view.x), cell_clip.y, cell_clip.w, cell_clip.h);
+                                let shown = ui::fit_text(&fonts.f13, cell, cell_clip.w);
+                                let colr = if ri == 0 { TEXT } else { TEXT_DIM };
+                                fonts.f13.draw_clip(
+                                    c,
+                                    cell_clip.x,
+                                    ry + (row_h - fonts.f13.line_height) / 2,
+                                    &shown,
+                                    colr,
+                                    Some(clip2),
+                                );
+                                rx += cw;
+                            }
+                        }
+                        for ri in 0..=nrows {
+                            let ly = y + ri * row_h;
+                            c.fill_rect_clip(view.x + PAGE_PAD_X, ly, totw, 1, BORDER_SOFT, view);
+                        }
+                    }
+                    y += bh + 14;
+                }
+                Block::Canvas { id, w, h } => {
+                    let dw = (*w).min(text_w).max(16);
+                    let dh = (*h).clamp(16, 700);
+                    let r = Rect::new(view.x + PAGE_PAD_X, y, dw, dh);
+                    if r.bottom() > view.y && r.y < view.bottom() {
+                        c.fill_rect_clip(r.x, r.y, r.w, r.h, 0x0A101C, view);
+                        let mut drawn = false;
+                        if let Some(rt) = &web {
+                            if let Some((cw, ch, px)) = rt.canvas_pixels(&id) {
+                                if cw > 0 && ch > 0 && !px.is_empty() {
+                                    let ys = r.y.max(view.y);
+                                    let ye = r.bottom().min(view.bottom());
+                                    let xs = r.x.max(view.x);
+                                    let xe = r.right().min(view.right() - 8);
+                                    let cw_px = c.w;
+                                    let cpx = &mut c.px;
+                                    let count = cpx.len();
+                                    for sy in ys..ye {
+                                        let dy = ((sy - r.y) as f32 * ch as f32 / dh as f32) as i32;
+                                        if dy < 0 || dy >= ch {
+                                            continue;
+                                        }
+                                        for sx in xs..xe {
+                                            let dx = ((sx - r.x) as f32 * cw as f32 / dw as f32) as i32;
+                                            if dx < 0 || dx >= cw {
+                                                continue;
+                                            }
+                                            let col = px[(dy * cw + dx) as usize] & 0xFFFFFF;
+                                            let di = (sy * cw_px + sx) as usize;
+                                            if di < count {
+                                                cpx[di] = col;
+                                            }
+                                        }
+                                    }
+                                    drawn = true;
+                                }
+                            }
+                        }
+                        if !drawn {
+                            fonts.f13.draw_clip(
+                                c,
+                                r.x + 10,
+                                r.y + 10,
+                                &format!("canvas «{}» — ещё не нарисован скриптом", id),
+                                TEXT_MUTE,
+                                Some(view),
+                            );
+                        }
+                        c.fill_rect_clip(r.x, r.y, r.w, 1, BORDER, view);
+                        c.fill_rect_clip(r.x, r.bottom() - 1, r.w, 1, BORDER, view);
+                        c.fill_rect_clip(r.x, r.y, 1, r.h, BORDER, view);
+                        c.fill_rect_clip(r.right() - 1, r.y, 1, r.h, BORDER, view);
+                    }
+                    y += dh + 14;
                 }
                 Block::P(runs) | Block::Li(runs) | Block::Quote(runs) => {
                     let kind = match blk {
@@ -1480,6 +1760,7 @@ impl BrowserApp {
             Some(st),
         );
         self.page = Some(page);
+        self.web = web;
     }
 }
 
@@ -1493,11 +1774,18 @@ pub const START_PAGE: &str = r#"<html><head><title>Lumen — Домашняя с
 <li>Адресная строка: нажмите на поле, введите адрес, Enter. Ссылки на странице кликабельны.</li>
 <li>Кнопки Назад, Вперёд и Обновить; колесо мыши и стрелки прокручивают страницу.</li>
 <li>Реальные сайты по http:// и https:// — с редиректами и HTTPS-сертификатами. Для сети откройте «Настройки → Сеть».</li>
-<li>Локальные страницы: lumen://start, lumen://guide, lumen://compat и file:///путь/файл.html</li>
+<li>Локальные страницы: lumen://start, lumen://guide, lumen://compat, lumen://js, lumen://webgl, lumen://ts и file:///путь/файл.html</li>
+<li>HTML: заголовки, абзацы, списки, цитаты, ссылки, таблицы, <b>canvas</b>, кнопки и элементы форм.</li>
+<li>JavaScript: собственный интерпретатор (переменные, функции, стрелочные функции, циклы, массивы, объекты, DOM, таймеры, Math, JSON, canvas 2D, WebGL).</li>
+<li>TypeScript: script type="text/typescript" — типы снимаются на лету (interface, type, enum, generics, as).</li>
 </ul>
+<h2>Демонстрации</h2>
+<p><b><a href="lumen://js">JavaScript и canvas 2D</a></b> — кнопки, DOM, анимация на холсте.</p>
+<p><b><a href="lumen://webgl">WebGL</a></b> — вращающийся треугольник: шейдеры, uniform mat4, растеризация.</p>
+<p><b><a href="lumen://ts">TypeScript</a></b> — аннотации типов, interface, enum и canvas.</p>
 <h2>Попробуйте</h2>
 <p>Откройте <b><a href="https://example.com">https://example.com</a></b> или <b><a href="http://neverssl.com">http://neverssl.com</a></b>, затем нажмите <b><a href="lumen://guide">Руководство</a></b> и вернитесь кнопкой «Назад».</p>
-<blockquote>Браузер — часть Lumen OS. Страницы рисуются собственным HTML-рендерером из исходника; JavaScript и вёрстка CSS не поддерживаются.</blockquote>
+<blockquote>Браузер — часть Lumen OS. Страницы рисуются собственным HTML-рендерером; CSS-вёрстка не поддерживается, JavaScript и TypeScript исполняются встроенным движком.</blockquote>
 <hr>
 <p>Lumen OS · минималистичная система на Rust</p>
 </body></html>"#;
@@ -1535,3 +1823,153 @@ pub const COMPAT_PAGE: &str = r#"<html><head><title>Lumen — Совместим
 </ul>
 <p><a href="lumen://start">На главную</a> · <a href="lumen://guide">Руководство по вводу</a></p>
 </body></html>"#;
+
+pub const JS_PAGE: &str = r##"<html><head><title>Lumen — JavaScript и canvas 2D</title></head><body>
+<h1>JavaScript в браузере Lumen</h1>
+<p>Собственный интерпретатор JS: переменные, функции, циклы, объекты, массивы, DOM, таймеры, canvas 2D и WebGL. Нажмите кнопку — счётчик ниже изменится.</p>
+<h2>Счётчик и DOM</h2>
+<p>Нажатий: <b id="count">0</b> · <button id="btn" onclick="increment()">+1</button> · <button onclick="resetCounter()">Сброс</button></p>
+<p id="clock">Таймер ещё не запускался</p>
+<h2>Canvas 2D</h2>
+<canvas id="c2d" width="360" height="200"></canvas>
+<p>Квадрат движется по холсту, круг залит, треугольник обведён (fill и stroke).</p>
+<h2>Таблица</h2>
+<table>
+<tr><th>Движок</th><th>Возможности</th></tr>
+<tr><td>JavaScript</td><td>DOM, таймеры, canvas 2D, WebGL</td></tr>
+<tr><td>TypeScript</td><td>снятие типов, interface, enum</td></tr>
+</table>
+<p><a href="lumen://webgl">Пример WebGL</a> · <a href="lumen://ts">Пример TypeScript</a></p>
+<script>
+var count = 0;
+function increment() {
+  count = count + 1;
+  document.getElementById("count").textContent = String(count);
+}
+function resetCounter() {
+  count = 0;
+  document.getElementById("count").textContent = "0";
+}
+var angle = 0;
+var startTime = Date.now();
+function draw() {
+  var c = document.getElementById("c2d");
+  var ctx = c.getContext("2d");
+  ctx.fillStyle = "#0c1322";
+  ctx.fillRect(0, 0, 360, 200);
+  angle = angle + 0.04;
+  var x = 180 + 120 * Math.cos(angle) - 25;
+  var y = 100 + 50 * Math.sin(angle * 2) - 25;
+  ctx.fillStyle = "#6d9eff";
+  ctx.fillRect(x, y, 50, 50);
+  ctx.fillStyle = "#6fe3b0";
+  ctx.beginPath();
+  ctx.arc(80, 100, 34, 0, 6.283185);
+  ctx.fill();
+  ctx.strokeStyle = "#f0c36b";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(260, 60);
+  ctx.lineTo(320, 150);
+  ctx.lineTo(220, 150);
+  ctx.closePath();
+  ctx.stroke();
+  var sec = Math.floor((Date.now() - startTime) / 1000);
+  document.getElementById("clock").textContent = "Анимация идёт: " + sec + " с";
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body></html>"##;
+
+pub const WEBGL_PAGE: &str = r##"<html><head><title>Lumen — WebGL</title></head><body>
+<h1>WebGL: вращающийся треугольник</h1>
+<p>Программный WebGL 1: вершинный и фрагментный шейдеры GLSL, uniform mat4, varying-цвет, растеризация на ЦП в canvas.</p>
+<canvas id="gl" width="360" height="240"></canvas>
+<p><a href="lumen://js">JavaScript и canvas 2D</a> · <a href="lumen://ts">TypeScript</a></p>
+<script>
+var canvas = document.getElementById("gl");
+var gl = canvas.getContext("webgl");
+var vsSource = "attribute vec3 aPos; uniform mat4 uRot; varying vec3 vColor; void main() { gl_Position = uRot * vec4(aPos, 1.0); vColor = aPos * 0.5 + 0.5; }";
+var fsSource = "precision mediump float; varying vec3 vColor; void main() { gl_FragColor = vec4(vColor, 1.0); }";
+function compile(type, src) {
+  var sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  return sh;
+}
+var prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSource));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSource));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+var buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+var verts = [0.0, 0.65, 0.0, -0.6, -0.5, 0.0, 0.6, -0.5, 0.0];
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+var loc = gl.getAttribLocation(prog, "aPos");
+gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+var uRot = gl.getUniformLocation(prog, "uRot");
+var t = 0;
+function frame() {
+  t = t + 0.03;
+  gl.viewport(0, 0, 360, 240);
+  gl.clearColor(0.05, 0.08, 0.14, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  var c = Math.cos(t);
+  var s = Math.sin(t);
+  var m = [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  gl.uniformMatrix4fv(uRot, false, m);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body></html>"##;
+
+pub const TS_PAGE: &str = r##"<html><head><title>Lumen — TypeScript</title></head><body>
+<h1>TypeScript без компилятора</h1>
+<p>Тег script type="text/typescript": браузер снимает типы (аннотации, interface, type, enum, generics, as) и исполняет код.</p>
+<p id="tsout">Скрипт TypeScript ещё не выполнен.</p>
+<h2>Диаграмма</h2>
+<canvas id="tsc" width="360" height="160"></canvas>
+<h2>Таблица значений</h2>
+<table>
+<tr><th>Точка</th><th>Расстояние</th></tr>
+<tr><td>(3, 4)</td><td>5</td></tr>
+<tr><td>(1, 1)</td><td>корень из 2</td></tr>
+<tr><td>(6, 8)</td><td>10</td></tr>
+</table>
+<p><a href="lumen://js">JavaScript и canvas 2D</a> · <a href="lumen://webgl">WebGL</a></p>
+<script type="text/typescript">
+interface Point { x: number; y: number; }
+type Mode = number;
+enum State { Idle = 0, Run = 1 }
+function dist(p: Point): number {
+  return Math.sqrt(p.x * p.x + p.y * p.y);
+}
+function add(a: number, b: number): number { return a + b; }
+let pts: Point[] = [{ x: 3, y: 4 }, { x: 1, y: 1 }, { x: 6, y: 8 }];
+let sum: number = 0;
+for (let i: number = 0; i < pts.length; i++) {
+  sum += dist(pts[i]);
+}
+let state: State = State.Run;
+let msg: string = "Сумма расстояний: " + sum.toFixed(2) + ", режим: " + (state === State.Run ? "Run" : "Idle") + ", add(2, 3) = " + add(2, 3);
+document.getElementById("tsout").textContent = msg;
+const cv: HTMLElement = document.getElementById("tsc") as HTMLElement;
+const ctx = cv.getContext("2d");
+ctx.fillStyle = "#0c1322";
+ctx.fillRect(0, 0, 360, 160);
+for (let i: number = 0; i < pts.length; i++) {
+  const h: number = dist(pts[i]) * 12;
+  ctx.fillStyle = "#6fe3b0";
+  ctx.fillRect(40 + i * 100, 140 - h, 56, h);
+}
+ctx.fillStyle = "#6d9eff";
+ctx.beginPath();
+ctx.arc(320, 30, 14, 0, 6.283185);
+ctx.fill();
+</script>
+</body></html>"##;

@@ -404,18 +404,129 @@ Ctrl+R — обновить. Если схема не указана, подст
 Назад/Вперёд/Обновить.
 
 Рендерер понимает заголовки h1–h6 (h1, h2, h3–h6), абзацы, списки `<ul>/<ol>/<li>`,
-цитаты `<blockquote>`, `<hr>`, `<pre>`/код, ссылки `<a href>`, `alt` у картинок;
-пропускает `<script>/<style>/<noscript>/<template>/<svg>/<iframe>` и комментарии;
+цитаты `<blockquote>`, `<hr>`, `<pre>`/код, ссылки `<a href>`, **таблицы**
+(`<table>/<tr>/<th>/<td>` — сетка с заголовком и чередованием строк), **`<canvas>`**
+(холст рисуется скриптом: canvas 2D или WebGL), кнопки `<button>` и элементы форм
+(`<input>` — поле, флажок, кнопка; `<select>`, `<textarea>`), `alt` у картинок;
 декодирует HTML-сущности (именованные и числовые); относительные ссылки, `//` и
 якоря разрешаются от текущего адреса. Ответы `text/plain`, JSON и XML показываются
-моноширинным текстом. Встроенные страницы: `lumen://start` (со ссылками на примеры
-сайтов), `lumen://guide`, `lumen://compat`; файлы с диска — `file:///путь/файл.html`
-(например, двойной клик по `Documents/index.html` в «Файлах»). Прокрутка — колесо,
-↑/↓, PgUp/PgDn, Home; Backspace — назад, Alt+←/→ — история.
+моноширинным текстом. Встроенные страницы: `lumen://start`, `lumen://guide`,
+`lumen://compat`, демо `lumen://js` (JavaScript и canvas 2D), `lumen://webgl`
+(вращающийся треугольник на шейдерах), `lumen://ts` (TypeScript); файлы с диска —
+`file:///путь/файл.html`. Прокрутка — колесо, ↑/↓, PgUp/PgDn, Home; Backspace —
+назад, Alt+←/→ — история.
+
+**JavaScript и DOM.** Встроенный интерпретатор JS (без внешних зависимостей):
+переменные `let/const/var`, функции и стрелочные функции, замыкания, `if/else`,
+циклы `for`, `while`, `do..while`, `for..of`, `switch` (нет), `break/continue`,
+`return`, `try/catch/throw`, массивы и объекты (литералы, `...`-spread, методы
+`push/pop/map/filter/forEach/reduce/slice/splice/join/sort/...`), строки и их
+методы, `Math`, `JSON.stringify/parse`, `Date.now()`, `parseInt/parseFloat`,
+`Number/String/Boolean`, `Float32Array`/`Uint16Array`/… (массивы чисел).
+Работа с DOM: `document.getElementById`, `querySelector/querySelectorAll`,
+`createElement`, `appendChild`, `removeChild`, `setAttribute/getAttribute`,
+`innerHTML`, `textContent`, `value`, `checked`, `style`, `el.onclick = fn`,
+`addEventListener('click'|'input'|'load'|'DOMContentLoaded')`, всплытие не
+моделируется; после изменения DOM страница перерисовывается. Таймеры:
+`setTimeout/setInterval/clearTimeout/clearInterval`, `requestAnimationFrame`,
+`console.log`, `alert`. Обработчик `onclick="…"` и ссылки `javascript:` и
+`<button>` исполняются по клику. Canvas 2D: `fillStyle/strokeStyle/lineWidth/
+globalAlpha/font`, `fillRect/strokeRect/clearRect`, пути (`beginPath/moveTo/
+lineTo/closePath/arc/rect/roundRect`, `fill/stroke`), `fillText` (заглушка),
+`save/restore/translate/rotate/scale` (заглушки), `measureText`, градиенты
+(заглушка). **TypeScript**: `<script type="text/typescript">` — перед исполнением
+собственный транспилятор снимает типы: аннотации параметров и переменных,
+возвращаемые типы, `interface`, `type`, `enum` (превращается в объект),
+generics у вызовов и функций, `as`, `!`, модификаторы `public/private/readonly/
+declare/abstract/override`, `import`/`export` (импорты отбрасываются). Не
+поддерживаются: классы (`class` пропускается), async/await (ключевые слова
+игнорируются), генераторы, деструктуризация, spread в параметрах, `switch`,
+регулярные выражения, DOM-селекторы с атрибутами и псевдоклассами,
+CSS-вёрстка (стили не применяются), куки и localStorage, загрузка внешних
+`<script src>` и `fetch`/`XMLHttpRequest`. Исключение JS показывается в строке
+состояния браузера («JS: …»).
+
+**WebGL** (`canvas.getContext('webgl')` / `experimental-webgl` / `webgl2`):
+программный WebGL 1 на ЦП. Шейдеры GLSL: объявления `attribute/uniform/varying/
+const` (float/int/bool/vec2-4/mat4), тело `void main()` — присваивания, объявления
+локальных переменных, выражения (`+ - * /`, `vecN(...)`, `mat4(...)`, `float(...)`,
+свizzles `.xyz/.rgb` и др., вызовы `sin/cos/tan/abs/floor/ceil/fract/sqrt/pow/
+min/max/clamp/mix/step/smoothstep/length/dot/cross/normalize/reflect/atan/mod/…`).
+Поддерживаются `createShader/shaderSource/compileShader/createProgram/attachShader/
+linkProgram/useProgram/getAttribLocation/getUniformLocation`, `createBuffer/
+bindBuffer/bufferData/createBuffer` (ARRAY_BUFFER/ELEMENT_ARRAY_BUFFER),
+`enableVertexAttribArray/vertexAttribPointer`, `uniform1f/2f/3f/4f/1i/1fv/2fv/3fv/
+4fv/uniformMatrix4fv`, `clearColor/clear/clearDepth/viewport`, `enable/disable`
+(DEPTH_TEST, CULL_FACE), `drawArrays` (POINTS/LINES/LINE_LOOP/LINE_STRIP/TRIANGLES/
+TRIANGLE_STRIP/TRIANGLE_FAN), `drawElements` (UNSIGNED_SHORT), `getExtension`
+(возвращает null), `getError` (0). Отсечение по пирамиде видимости (клиппинг в
+однородных координатах), перспективно-корректная интерполяция varying, z-буфер.
+Не поддерживаются: текстуры, blending, фреймбуферы, несколько атрибутов одного
+шейдера сверх объявленных, вложенные функции в шейдерах, `if/for` в шейдерах,
+mat2/mat3.
 
 Для выхода в интернет настройте сеть в «Настройки → Сеть» (DHCP или вручную) и
-проверьте связь кнопкой «Проверить связь». Ограничения: нет JavaScript и CSS, формы
-и куки не поддерживаются, размер страницы ограничен 5 МБ (тело — 2,5 МБ).
+проверьте связь кнопкой «Проверить связь». Ограничения: CSS-вёрстка не
+поддерживается, куки и внешние скрипты — нет, размер страницы ограничен 5 МБ
+(тело — 2,5 МБ).
+
+### Графика (OpenGL, Vulkan, WebGL)
+
+Системная графическая поддержка встроена в образ (пакеты Alpine v3.23 в
+`tools/wine-apks`, 106 пакетов, 242,3 МБ; в rootfs `Wine/Xvfb: пакетов 106,
+файлов 3155`):
+
+* **OpenGL**: Mesa 25.2.7, программный драйвер llvmpipe (`libgallium-25.2.7.so`,
+  `libGL.so.1`, `libEGL.so.1`, `libGLESv2.so.2`, `libgbm`, `mesa-dri-gallium`)
+  — OpenGL 4.5 Compatibility/Core, OpenGL ES 3.2 (LLVM 21.1.2).
+* **Vulkan**: загрузчик `libvulkan.so.1` 1.4.321 и программный Vulkan-драйвер
+  lavapipe (`libvulkan_lvp.so`, `lvp_icd.x86_64.json` из `mesa-vulkan-swrast`) —
+  Vulkan 1.4.318, устройство `llvmpipe` типа CPU (`DRIVER_ID_MESA_LLVMPIPE`).
+* **Утилиты проверки**: `glxinfo`, `eglinfo`, `glxgears` (`mesa-utils`),
+  `vulkaninfo` (`vulkan-tools`, в т.ч. `vkcube`).
+
+Приложение **«Графика»** (новая иконка-монитор с RGB-призмой в доке и Launchpad):
+запускает под Xvfb :99 `/usr/bin/glxinfo -B` и `/usr/bin/vulkaninfo --summary`
+с переменными `LIBGL_ALWAYS_SOFTWARE=1`, `GALLIUM_DRIVER=llvmpipe`,
+`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json` и показывает
+карточки: «OpenGL · Mesa llvmpipe» (производитель, рендерер, версия, Core,
+OpenGL ES), «Vulkan · lavapipe» (загрузчик, GPU, тип, Vulkan API, драйвер, ID),
+«WebGL и библиотеки» (наличие `libGL.so.1`, `libEGL.so.1`, `libGLESv2.so.2`,
+`libvulkan.so.1`, `libvulkan_lvp.so`). Кнопка «Проверить снова» (или Enter)
+перезапускает проверку, статус-строка показывает итог. WebGL-контекст браузера
+использует ту же программную растеризацию (см. «Браузер»). Wine получает
+`opengl32.dll`, `vulkan-1.dll`, `winevulkan.dll`, `wined3d.dll` из комплекта.
+
+### Steam (игровой лаунчер)
+
+Новое приложение **«Steam»** (иконка-поршень в доке, 5-й слот, и в Launchpad) в
+тёмно-синем оформлении Steam: шапка «STEAM · Игровой лаунчер Lumen OS» с
+индикатором «Wine 10.19 · Xvfb :99», слева — библиотека игр, справа — карточка
+выбранной игры. Возможности:
+
+* **Библиотека** хранится в `/root/.config/lumen/steam-games.tsv` (имя и путь к
+  `.exe`), загружается при старте; строки — иконка с буквой, имя, файл; выбор
+  мышью, ↑/↓, колесо мыши прокручивает список.
+* **Сканировать папки** — рекурсивно (на один уровень вглубь для `steamapps`)
+  ищет `.exe` в `/home/user/{Desktop,Downloads,Documents,Games,steamapps}`,
+  `/root/...`, `/usr/lumen/games`, `/opt/games` и добавляет новые игры (демо
+  `Desktop/notepad.exe` и `hello.exe` находятся сразу).
+* **Добавить игру по пути** — поле ввода пути к `.exe` (клик — фокус, ввод с
+  клавиатуры, Backspace, Enter — добавить) и кнопка «Добавить»; дубликаты не
+  добавляются, имя берётся из имени файла.
+* **▶ Запустить** (или Enter) — запускает выбранный `.exe` через Wine: окно
+  «Wine» открывается с программой (та же логика, что «Запустить в Wine» в
+  «Совместимости»); отсутствие файла и пустая библиотека дают подсказку в
+  статус-строке.
+* **Убрать из библиотеки** — удаляет выбранную запись из списка и файла.
+* **Установить Steam** — в фоновом потоке скачивает настоящий установщик
+  `SteamSetup.exe` (CDN Valve, до 80 МБ, `curl` с таймаутом 110 с) в
+  `/home/user/Downloads`, по завершении добавляет «Steam Setup» в библиотеку —
+  его можно запустить кнопкой «Запустить» (установка Steam под Wine зависит от
+  сети и GPU-возможностей Wine; сам установщик скачивается и запускается).
+  Ошибки загрузки показываются в статус-строке.
+
+### Диспетчер задач
 
 ### Центр обновлений
 Открывается зелёной иконкой в доке, плиткой в Launchpad или из меню-логотипа
@@ -543,6 +654,17 @@ Wi-Fi: перебор точек и стратегий после WRONG_KEY, п�
 `releases/latest/download/lumen-update.txt` отдаёт манифест 1.4.9 — центр
 обновлений предложит обновление с любой установленной версии (пакет заменяет
 `bin/lumen-shell`, `/etc/lumen-version` и `/etc/os-release`).
+
+**Обновление 1.4.14 (31.12.2026):** исходники 1.4.14 выложены в ветку `main`
+репозитория `Olo478/lumen-os`, опубликован релиз `v1.4.14` («Обновление 1.4.14 —
+графика OpenGL/Vulkan/WebGL, Steam и JavaScript/TypeScript в браузере») с ассетами
+`lumen-update.txt` (1466 Б) и `lumen-update-1.4.14.tar.gz` (5 181 574 Б, SHA-256
+`89b3548b683a98b4d99a4d9eb7cb40b31b121716c155855184bd4e920ed39961`):
+`releases/latest/download/lumen-update.txt` отдаёт манифест 1.4.14 — центр
+обновлений предложит обновление с любой установленной версии (пакет заменяет
+`init`, `bin/lumen-shell`, `/etc/lumen-version`, `/etc/os-release` и добавляет
+библиотеки и утилиты графики: `libvulkan.so.1`, `libvulkan_lvp.so`, `lvp_icd`,
+`glxinfo`, `eglinfo`, `glxgears`, `vulkaninfo`, `vkcube`).
 
 **Обновление 1.4.13 (31.12.2026):** исходники 1.4.13 выложены в ветку `main`
 репозитория `Olo478/lumen-os`, опубликован релиз `v1.4.13` («Обновление 1.4.13 —
@@ -713,6 +835,8 @@ VMware Workstation Pro 26.0.1 (процессор 2 vCPU, BIOS, `-vga`-экви�
 68. Браузер и часы (ISO 1.4.13, 31.12.2026): после 1.4.12 пользователь на ноутбуке получил «Поток загрузки завершился неожиданно и время ожидания ответа истекло» при загрузке сайта. Воспроизведено в QEMU без serial-порта (`-serial none`, `/dev/console` = `tty0`, как на ноутбуке) с `-rtc base=2026-06-01T00:00:00`: страница `https://example.com` падала с «Ошибка загрузки / Поток загрузки завершился неожиданно» (при `console=ttyS0` и при верных часах всё работало). Причина: в `timesync::sync` использовался `println!`, а он паникует при ошибке записи в stdout (на ноутбуке stdout — консоль `tty0`/fbcon); `sync()` вызывался из потока загрузки браузера (curl код 60 → синхронизация), паника убивала поток, канал `mpsc` обрывался (`TryRecvError::Disconnected`) → страница «Поток загрузки завершился неожиданно». В 1.4.13: `timesync.rs` пишет только через `crate::klog` (stderr с `let _ = …` и `/dev/kmsg`, ошибки игнорируются, паник нет); в `browser.rs::start_fetch` тело потока обёрнуто в `std::panic::catch_unwind` — при панике возвращается `FetchResult` с ошибкой «внутренняя ошибка загрузки: <текст>» и записью в `klog`, а не обрыв канала. Проверено: ISO 1.4.13 — в initramfs `etc/lumen-version` = `1.4.13`, `bin/lumen-shell` 2 997 944 Б (строки `паника потока загрузки`, `timesync:`), `init` 773 800 Б, 214 модулей с `ccm.ko`; VMware (BIOS): `modules loaded: 214 ok, 0 failed`, `desktop ready`; QEMU без serial, `-rtc base=2026-06-01` и сеть user (e1000): браузер открыл `https://example.com` (страница Example Domain загружена), часы после синхронизации в потоке загрузки показали «чт, 31 декабря 18:27» — без падений и без «Поток загрузки завершился неожиданно». Сборка 1.4.13: `out/lumen-os-1.4.13.iso` (385,2 МБ, 385 171 456 байт, SHA-256 `7A5AB62F971B965D451544B1B90FF97694B86FECE7B59C41A190B19FA14D3143`; `out/lumen-os.iso` обновлён до этой же сборки).
 Скриншоты: `docs/screenshots/`.
 
+69. Графика, браузер и Steam (ISO 1.4.14, 31.12.2026): сборка — 388,8 МБ (189 821 сектор), SHA-256 `E7B1E19CCCF25851C0346B79A3E2BBB10E1C542B079F09BF32EF3376C7BB5C84`, `out/lumen-os.iso` обновлён до этой сборки; в rootfs `Wine/Xvfb: пакетов 106, файлов 3155` (новые `vulkan-loader`, `mesa-vulkan-swrast`, `vulkan-tools`, `mesa-utils`, `mesa-dri-gallium`), записей 4716, initramfs 1050,2 МБ (372,1 МБ gz), `bin/lumen-shell` 3 725 464 Б, модулей 215. VMware-клон (BIOS, 4096 МБ): `modules loaded: 214 ok, 0 failed`, `desktop ready`; «Графика» (новая иконка-монитор в доке, 6-й слот) — OpenGL: Mesa, `llvmpipe (LLVM 21.1.2, 256 bits)`, 4.5 Compatibility Mesa 25.2.7, Core 4.5, OpenGL ES 3.2; Vulkan: загрузчик 1.4.321, GPU `llvmpipe — ЦП (программный)`, API 1.4.318, `Mesa 25.2.7 (LLVM 21.1.2)`, `DRIVER_ID_MESA_LLVMPIPE`; библиотеки `libGL.so.1`, `libEGL.so.1`, `libGLESv2.so.2`, `libvulkan.so.1`, `libvulkan_lvp.so` — есть (serial: `graphics: OpenGL ok (llvmpipe…), Vulkan ok (GPU: llvmpipe…)`) — `docs/screenshots/48-graphics-open-gl-vulkan.png`. Браузер: `lumen://js` — таблица, кнопки-ссылки `[ +1 ]`/`[ Сброс ]` (два клика → «Нажатий: 2»), canvas 2D-анимация (круг залит, треугольник обведён, квадрат движется), текст «Анимация идёт: N с» обновляется из JS — `docs/screenshots/49-browser-js-canvas.png`; `lumen://webgl` — вращающийся треугольник с градиентом от varying-цвета (шейдеры GLSL, uniform mat4) — `docs/screenshots/50-browser-webgl.png`; `lumen://ts` — TypeScript исполнен: «Сумма расстояний: 16.41, режим: Run, add(2, 3) = 5», столбцы canvas 2D — `docs/screenshots/51-browser-typescript.png`. Steam (новая иконка-поршень в доке, 5-й слот): «Сканировать папки» → `steam: Найдено и добавлено игр: 2 (всего 2)` (найдены `Desktop/hello.exe` и `Desktop/notepad.exe`), выбор игры, «▶ Запустить» → `wine: hello.exe запущен`, `wine: окно открыто для /home/user/Desktop/hello.exe` — окно Wine с программой открылось — `docs/screenshots/52-steam-launcher.png`, `docs/screenshots/53-steam-wine-launch.png`; «Установить Steam» → `steam: старт загрузки SteamSetup.exe`, `steam: SteamSetup.exe загружен`, в библиотеке появилась игра «Steam Setup» (2,3 МБ) — `docs/screenshots/54-steam-setup-downloaded.png`. QEMU (TCG, 3072 МБ, xHCI + usb-tablet, управление через QMP `input-send-event`, 1280×800): рабочий стол загрузился; «Графика» кликом из дока — OpenGL `llvmpipe (LLVM 21.1.2, 128 bits)` 4.5 Compatibility/Core Mesa 25.2.7, OpenGL ES 3.2, Vulkan 1.4.318 lavapipe `llvmpipe (LLVM 21.1.2, 128 bits)` — `docs/screenshots/55-qemu-graphics.png`; браузер из дока, стартовая страница с новыми разделами, клик по ссылке «JavaScript и canvas 2D» → `lumen://js`: «Нажатий: 0» (кнопка `[ +1 ]`), «Анимация идёт: 5 с», canvas нарисован — `docs/screenshots/56-qemu-browser-js.png`. Пакет обновления 1.4.14: 5 181 574 Б, манифест 1466 Б, SHA-256 `89b3548b683a98b4d99a4d9eb7cb40b31b121716c155855184bd4e920ed39961`.
+
 ## Ограничения
 
 * Всё живёт в ОЗУ: изменения файлов в системе сохраняются до перезагрузки — в том числе в системе, установленной на диск инсталлятором (она разворачивается в tmpfs при загрузке, раздел ext4 служит источником). Для
@@ -743,12 +867,23 @@ VMware Workstation Pro 26.0.1 (процессор 2 vCPU, BIOS, `-vga`-экви�
   сети, WPA2‑PSK (включая WPA2‑PSK‑SHA256 и PMF) и WPA3‑SAE; captive-portal/веб-вход не поддерживается. Для DHCP в VMware должна
   работать служба VMware DHCP Service (`VMnetDHCP`) — её можно включить в «Службах»
   Windows; либо задать адрес вручную в «Настройки → Сеть».
-* Браузер без JavaScript и CSS: страницы рисуются собственным HTML-рендерером
-  (заголовки h1–h6, абзацы, списки, цитаты, код, ссылки, `alt` картинок); формы,
-  куки, встроенное медиа и динамика не поддерживаются. Загрузка — через встроенный
-  `curl` (HTTP/HTTPS, до 5 МБ, 25 с) из фонового потока; при ошибке сети
-  показывается страница с подсказкой. Поддерживаются встроенные `lumen://…` и
-  локальные HTML-файлы (`file://`).
+* Браузер: без CSS-вёрстки и без внешних скриптов — HTML-рендерер (заголовки
+  h1–h6, абзацы, списки, цитаты, код, ссылки, таблицы, `canvas`, кнопки и поля
+  форм, `alt` картинок), встроенные интерпретатор JavaScript и транспилятор
+  TypeScript (подмножество: без классов, async/await, генераторов,
+  деструктуризации, `switch`, регулярных выражений), программный WebGL 1 без
+  текстур/blending/фреймбуферов, canvas 2D без `fillText`. Куки, localStorage,
+  `<script src>`, fetch/XHR, аудио/видео и CSS не поддерживаются; после изменения
+  DOM страница перерисовывается целиком. Загрузка — через встроенный `curl`
+  (HTTP/HTTPS, до 5 МБ, 25 с) из фонового потока; при ошибке сети показывается
+  страница с подсказкой. Поддерживаются встроенные `lumen://…` и локальные
+  HTML-файлы (`file://`).
+* Графика программная (llvmpipe/lavapipe на ЦП): OpenGL 4.5, Vulkan 1.4 (lavapipe),
+  WebGL — без аппаратного ускорения; в VMware/QEMU с виртуальным GPU всё
+  рендерится на процессоре, сложные 3D-сцены могут быть медленными.
+* Steam-лаунчер запускает `.exe` через тот же Wine (x86_64, без DirectX и сети
+  в самом Wine); установщик `SteamSetup.exe` скачивается по сети, но полноценная
+  установка и работа Steam зависят от возможностей Wine и GPU.
 * Wine работает через встроенный Xvfb :99 (800×600×24) и выводит окно программы
   как окно Lumen; проверены x64 Windows GUI-программы (Блокнот из комплекта
   Wine). 32-битные `.exe` (PE32) не проверялись (в образе только x86_64-часть

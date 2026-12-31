@@ -1,11 +1,15 @@
 pub mod browser;
 pub mod compat;
 pub mod files;
+pub mod graphics;
 pub mod installer;
 pub mod minecraft;
 pub mod net;
 pub mod notepad;
 pub mod settings;
+pub mod steam;
 pub mod taskmgr;
 pub mod updater;
+pub mod webgl;
+pub mod webjs;
 pub mod wine;
