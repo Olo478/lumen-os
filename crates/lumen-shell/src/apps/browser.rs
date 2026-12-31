@@ -865,7 +865,30 @@ impl BrowserApp {
         let (tx, rx) = mpsc::channel();
         let u = url.to_string();
         std::thread::spawn(move || {
-            let res = fetch_url(&u);
+            // Паника в загрузке не должна обрывать поток без результата (иначе
+            // браузер показывал «Поток загрузки завершился неожиданно»):
+            // перехватываем её и возвращаем как обычную ошибку страницы.
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch_url(&u)))
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = e.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "неизвестная ошибка".to_string()
+                    };
+                    crate::klog(&format!("browser: паника потока загрузки: {}", msg));
+                    FetchResult {
+                        status: 0,
+                        content_type: String::new(),
+                        final_url: u.clone(),
+                        body: String::new(),
+                        error: Some(format!("внутренняя ошибка загрузки: {}", msg)),
+                    }
+                }
+            };
             let _ = tx.send(res);
         });
         self.fetch_rx = Some(rx);

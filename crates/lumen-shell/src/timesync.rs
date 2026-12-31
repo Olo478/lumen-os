@@ -193,22 +193,31 @@ pub fn sync(force: bool, url_hint: Option<&str>) -> bool {
         return false;
     }
     let before = now_epoch();
-    println!("timesync: часы {} — синхронизация (NTP)", fmt_utc(before));
+    // Только klog: println! паникует при ошибке записи в stdout, а на ноутбуке
+    // stdout — консоль tty0 (fbcon), и запись оттуда может не пройти; паника в
+    // потоке загрузки браузера давала «Поток загрузки завершился неожиданно».
+    crate::klog(&format!(
+        "timesync: часы {} — синхронизация (NTP)",
+        fmt_utc(before)
+    ));
     if ntp_sync() {
-        println!("timesync: часы установлены {} (NTP)", fmt_utc(now_epoch()));
+        crate::klog(&format!(
+            "timesync: часы установлены {} (NTP)",
+            fmt_utc(now_epoch())
+        ));
         return true;
     }
     if http_date_sync(url_hint) {
-        println!(
+        crate::klog(&format!(
             "timesync: часы установлены {} (Date по HTTP; было {})",
             fmt_utc(now_epoch()),
             fmt_utc(before)
-        );
+        ));
         return true;
     }
-    println!(
+    crate::klog(&format!(
         "timesync: не удалось синхронизировать часы (было {})",
         fmt_utc(before)
-    );
+    ));
     false
 }
