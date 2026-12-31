@@ -36,7 +36,26 @@ fn mount(src: &str, target: &str, fstype: &str, flags: u64, data: &str) -> bool 
     rc == 0
 }
 
+/// Загруженный модуль виден в /sys/module: дефисы в имени файла ядро заменяет
+/// на подчёркивания (ghash-generic.ko -> ghash_generic).
+fn module_loaded(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let name = base.strip_suffix(".ko").unwrap_or(base).replace('-', "_");
+    Path::new(&format!("/sys/module/{}", name)).exists()
+}
+
 fn load_modules() {
+    load_modules_impl(false);
+}
+
+/// Догружает модули, которые пришли с пакетом обновления: load_modules() уже
+/// отработал до apply_saved_updates(), поэтому загруженные пропускаем, а новые
+/// (например, криптомодули ccm/ctr/aes для Wi-Fi) загружаем сейчас.
+fn load_modules_after_update() {
+    load_modules_impl(true);
+}
+
+fn load_modules_impl(skip_loaded: bool) {
     let order = fs::read_to_string("/lib/modules/modules.order").unwrap_or_default();
     let mut ok = 0;
     let mut fail = 0;
@@ -44,6 +63,9 @@ fn load_modules() {
     for line in order.lines() {
         let rel = line.trim();
         if rel.is_empty() || rel.starts_with('#') {
+            continue;
+        }
+        if skip_loaded && module_loaded(rel) {
             continue;
         }
         let path = format!("/lib/modules/{}", rel);
@@ -79,12 +101,23 @@ fn load_modules() {
             }
         }
     }
-    log(&format!(
-        "modules loaded: {} ok, {} failed {}",
-        ok,
-        fail,
-        failed_names.join(", ")
-    ));
+    if skip_loaded {
+        if ok > 0 || fail > 0 {
+            log(&format!(
+                "modules after updates: {} ok, {} failed {}",
+                ok,
+                fail,
+                failed_names.join(", ")
+            ));
+        }
+    } else {
+        log(&format!(
+            "modules loaded: {} ok, {} failed {}",
+            ok,
+            fail,
+            failed_names.join(", ")
+        ));
+    }
 }
 
 /// Если ядро не смогло открыть /dev/console (например, console=ttyS0 без
@@ -508,7 +541,7 @@ fn overlay_walk(root: &Path, dir: &Path, dst: &Path, count: &mut usize) -> Resul
 
 /// Применяет сохранённые центром обновлений пакеты (`.lumen-update/<версия>.tar.gz`
 /// на диске данных или в общей папке VMware) поверх rootfs до запуска оболочки.
-fn apply_saved_updates() {
+fn apply_saved_updates() -> bool {
     let mut pkgs: Vec<(String, PathBuf)> = Vec::new();
     collect_updates(Path::new("/mnt/data/.lumen-update"), &mut pkgs);
     if let Ok(rd) = fs::read_dir("/mnt/hgfs") {
@@ -520,7 +553,7 @@ fn apply_saved_updates() {
         }
     }
     if pkgs.is_empty() {
-        return;
+        return false;
     }
     pkgs.sort_by(|a, b| ver_cmp(&a.0, &b.0));
     let mut current = read_trim("/etc/lumen-version").unwrap_or_else(|| "0.0.0".to_string());
@@ -576,6 +609,7 @@ fn apply_saved_updates() {
     if applied > 0 {
         log(&format!("updates: всего применено обновлений: {}", applied));
     }
+    applied > 0
 }
 
 fn main() {
@@ -618,7 +652,9 @@ fn main() {
     mount_vmware_shared_folders();
 
     // Сохранённые центром обновлений пакеты (диск данных / общие папки)
-    apply_saved_updates();
+    if apply_saved_updates() {
+        load_modules_after_update();
+    }
 
     // Проводная сеть: DHCP на всех проводных интерфейсах
     setup_wired_network();

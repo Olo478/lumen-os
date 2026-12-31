@@ -23,6 +23,9 @@ ROOT_NAMES = [
     "e1000", "e1000e", "vmxnet3", "virtio_net", "af_packet",
     # Wi-Fi: стек 802.11 и драйверы распространённых карт
     "cfg80211", "mac80211", "rfkill",
+    # криптография для mac80211: без неё установка ключей падала с err=-2 (ENOENT):
+    # ieee80211_key_alloc() берёт ccm(aes) / gcm(aes) / cmac(aes) через crypto API
+    "ccm", "ctr", "gcm", "cmac", "ghash_generic", "gf128mul", "aes_ti",
     "iwlwifi", "iwlmvm", "iwldvm", "iwl4965", "iwl3945", "iwlegacy",
     "rtw88_*", "rtw89_*", "mt76*", "mt7601u",
     "ath10k_pci", "ath10k_usb", "ath11k_pci", "ath12k", "ath9k", "ath9k_htc", "ath5k",
