@@ -1008,18 +1008,83 @@ struct AttemptFail {
     wrong_key: bool,
 }
 
-/// Сводка обмена 4-Way Handshake из лога wpa_supplicant: сколько раз получено
-/// M1/M3 и отправлено M2/M4. Если M1 повторяется, а M3 нет — AP не принял M2
-/// (ключ/параметры) или не прислал M3; если M1 нет вовсе — EAPOL не дошёл.
+/// Счётчики обмена 4-Way Handshake: M1 принято, M2 отправлено, M3 принято,
+/// M4 отправлено. Если M1 повторяется, а M3 нет — AP не принял M2 (ключ или
+/// параметры) либо не прислал M3; если M1 нет вовсе — EAPOL не дошёл.
+fn four_way_counts(log: &str) -> (usize, usize, usize, usize) {
+    (
+        log.matches("RX message 1 of 4-Way Handshake").count(),
+        log.matches("Sending EAPOL-Key 2/4").count(),
+        log.matches("RX message 3 of 4-Way Handshake").count(),
+        log.matches("Sending EAPOL-Key 4/4").count(),
+    )
+}
+
 fn four_way_summary(log: &str) -> Option<String> {
-    let m1 = log.matches("RX message 1 of 4-Way Handshake").count();
-    let m2 = log.matches("Sending EAPOL-Key 2/4").count();
-    let m3 = log.matches("RX message 3 of 4-Way Handshake").count();
-    let m4 = log.matches("Sending EAPOL-Key 4/4").count();
+    let (m1, m2, m3, m4) = four_way_counts(log);
     if m1 + m2 + m3 + m4 == 0 {
         None
     } else {
         Some(format!("M1×{}, M2×{}, M3×{}, M4×{}", m1, m2, m3, m4))
+    }
+}
+
+/// Строка ошибки после отправки M4 (между «Sending EAPOL-Key 4/4» и отказом
+/// 4-way): сбой установки PTK/GTK/IGTK в драйвере или отсутствие GTK в M3.
+/// Именно она показывает настоящую причину WRONG_KEY, когда M3 и M4 уже прошли.
+fn post_m4_failure(log: &str, iface: &str) -> Option<String> {
+    let p = log.rfind("Sending EAPOL-Key 4/4")?;
+    let after = &log[p..];
+    let mut end = after.len();
+    for key in [
+        "4-Way Handshake failed",
+        "CTRL-EVENT-SSID-TEMP-DISABLED",
+        "CTRL-EVENT-DISCONNECTED",
+    ] {
+        if let Some(q) = after.find(key) {
+            if q > 0 && q < end {
+                end = q;
+            }
+        }
+    }
+    let seg = &after[..end];
+    let prefix = format!("{}: ", iface);
+    let known = [
+        "Failed to set PTK",
+        "No GTK KDE",
+        "Failed to configure GTK",
+        "Failed to configure IGTK",
+        "Failed to install GTK",
+        "Failed to install",
+        "Invalid EAPOL-Key MIC",
+        "set_key failed",
+    ];
+    let mut primary: Option<String> = None;
+    let mut secondary: Option<String> = None;
+    for l in seg.lines() {
+        let mut t = l.trim();
+        if let Some(rest) = t.strip_prefix(&prefix) {
+            t = rest.trim();
+        }
+        if t.is_empty() {
+            continue;
+        }
+        let low = t.to_lowercase();
+        if known.iter().any(|k| low.contains(&k.to_lowercase())) {
+            if primary.is_none() {
+                primary = Some(t.to_string());
+            }
+        } else if secondary.is_none()
+            && (low.contains("nl80211:") || low.contains("failed") || low.contains("error"))
+        {
+            secondary = Some(t.to_string());
+        }
+    }
+    match (primary, secondary) {
+        (Some(a), Some(b)) => Some(format!("{} [{}]", a, clip_chars(&b, 40))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -1332,15 +1397,33 @@ fn run_wifi_attempt(
     }
     let log = read_lossy("/tmp/wpa.log");
     let reason = if wrong_key {
-        let mut s = String::from(
-            "пароль отклонён: 4-Way Handshake failed (WRONG_KEY",
-        );
-        if let Some(sum) = four_way_summary(&log) {
-            s.push_str("; ");
-            s.push_str(&sum);
+        let (m1, m2, m3, m4) = four_way_counts(&log);
+        if m3 > 0 && m4 > 0 {
+            // M3 принят (MIC сошёлся), M4 отправлен — пароль/PSK подошли, а сбой
+            // произошёл после M4: установка PTK/GTK/IGTK или AP не прислал GTK в M3.
+            let sum = if (m1, m2, m3, m4) == (1, 1, 1, 1) {
+                "M1–M4 по разу".to_string()
+            } else {
+                format!("M1×{}, M2×{}, M3×{}, M4×{}", m1, m2, m3, m4)
+            };
+            let mut s = format!("4-way прошёл (пароль подошёл; {}), сбой ключей", sum);
+            match post_m4_failure(&log, name) {
+                Some(d) => {
+                    s.push_str(": ");
+                    s.push_str(&clip_chars(&d, 75));
+                }
+                None => s.push_str(" после M4 (WRONG_KEY)"),
+            }
+            s
+        } else {
+            let mut s = String::from("пароль отклонён: 4-Way Handshake failed (WRONG_KEY");
+            if let Some(sum) = four_way_summary(&log) {
+                s.push_str("; ");
+                s.push_str(&sum);
+            }
+            s.push(')');
+            s
         }
-        s.push(')');
-        s
     } else if sae_wrong {
         "пароль отклонён: SAE AUTH-REJECT (status_code=15)".to_string()
     } else if let Some(f) = failure {
@@ -1586,14 +1669,10 @@ pub fn wifi_connect(name: &str, ssid: &str, pass: &str) -> (bool, String) {
     });
     let mut parts: Vec<String> = Vec::new();
     parts.push(f.reason.clone());
-    if f.wrong_key {
-        // Для сбоя 4-way достаточно причины (в ней WRONG_KEY и счётчики M1..M4)
-        // и строки CTRL-EVENT-SSID-TEMP-DISABLED с reason=WRONG_KEY.
-        let tail = wifi_log_tail(&f.log, name, 1);
-        if !tail.is_empty() {
-            parts.push(tail.join(" | "));
-        }
-    } else {
+    if !f.wrong_key {
+        // Причина сбоя пароля самодостаточна (WRONG_KEY, счётчики M1..M4 или
+        // строка сбоя после M4), поэтому хвост к ней не добавляем — сообщение
+        // должно помещаться в две строки интерфейса.
         if let Some(l) = f.status.lines().find(|l| l.starts_with("wpa_state=")) {
             parts.push(l.trim().to_string());
         } else if !f.status.trim().is_empty() && !f.status.starts_with("Failed to connect to non-global")
