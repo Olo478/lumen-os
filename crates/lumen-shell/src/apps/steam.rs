@@ -64,11 +64,29 @@ fn name_from_path(path: &str) -> String {
         .unwrap_or_else(|| "Игра".to_string());
     if stem.eq_ignore_ascii_case("steamsetup") {
         "Steam Setup".to_string()
+    } else if stem.eq_ignore_ascii_case("steam") {
+        "Steam".to_string()
     } else if stem.is_empty() {
         "Игра".to_string()
     } else {
         stem
     }
+}
+
+/// Ищет установленный Steam в префиксе Wine (/home/user/.wine).
+fn installed_steam_path() -> Option<String> {
+    let candidates = [
+        "/home/user/.wine/drive_c/Program Files (x86)/Steam/steam.exe",
+        "/home/user/.wine/drive_c/Program Files/Steam/steam.exe",
+        "/home/user/.wine/drive_c/Steam/steam.exe",
+        "/home/user/.wine/drive_c/Games/Steam/steam.exe",
+    ];
+    for c in candidates {
+        if Path::new(c).exists() {
+            return Some(c.to_string());
+        }
+    }
+    None
 }
 
 fn load_library() -> Vec<Game> {
@@ -215,7 +233,12 @@ fn launch_download() -> Msg {
 
 impl SteamApp {
     pub fn new() -> SteamApp {
-        let games = load_library();
+        let mut games = load_library();
+        if let Some(p) = installed_steam_path() {
+            if !games.iter().any(|g| g.path == p) {
+                games.push(Game { name: "Steam".to_string(), path: p });
+            }
+        }
         let n = games.len();
         let sel = if n > 0 { Some(0) } else { None };
         SteamApp {
@@ -263,6 +286,12 @@ impl SteamApp {
                 added += 1;
             }
         }
+        if let Some(p) = installed_steam_path() {
+            if !self.games.iter().any(|g| g.path == p) {
+                self.games.push(Game { name: "Steam".to_string(), path: p });
+                added += 1;
+            }
+        }
         if self.sel.is_none() && !self.games.is_empty() {
             self.sel = Some(0);
         }
@@ -303,6 +332,37 @@ impl SteamApp {
         }
     }
 
+    /// Открыть установленный Steam (steam.exe в префиксе Wine), иначе — запустить Steam Setup.
+    fn open_steam(&mut self) {
+        if let Some(p) = installed_steam_path() {
+            if !self.games.iter().any(|g| g.path == p) {
+                self.games.push(Game { name: "Steam".to_string(), path: p.clone() });
+                save_library(&self.games);
+            }
+            if let Some(pos) = self.games.iter().position(|g| g.path == p) {
+                self.sel = Some(pos);
+            }
+            self.notice = "Открываю Steam через Wine…".to_string();
+            crate::klog("steam: открываю установленный Steam");
+            self.wine_request = Some(p);
+            return;
+        }
+        let setup = format!("{}/SteamSetup.exe", DOWNLOAD_DIR);
+        if Path::new(&setup).exists() {
+            if !self.games.iter().any(|g| g.path == setup) {
+                self.games.push(Game { name: "Steam Setup".to_string(), path: setup.clone() });
+                save_library(&self.games);
+            }
+            if let Some(pos) = self.games.iter().position(|g| g.path == setup) {
+                self.sel = Some(pos);
+            }
+            self.notice = "Steam ещё не установлен — открываю Steam Setup".to_string();
+            self.wine_request = Some(setup);
+        } else {
+            self.notice = "Steam не установлен: нажмите «Установить Steam»".to_string();
+        }
+    }
+
     fn install_steam(&mut self) {
         if self.downloading {
             return;
@@ -322,6 +382,16 @@ impl SteamApp {
     }
 
     pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        // Steam мог установиться после запуска Steam Setup — подхватываем steam.exe из префикса Wine.
+        if let Some(p) = installed_steam_path() {
+            if !self.games.iter().any(|g| g.path == p) {
+                self.add_game(&p);
+                self.notice = "Steam установлен — нажмите «Открыть Steam» или «Запустить»".to_string();
+                crate::klog("steam: обнаружен установленный Steam");
+                changed = true;
+            }
+        }
         let received = self.rx.as_ref().map(|rx| rx.try_recv());
         match received {
             Some(Ok(Msg::SteamDownloaded(res))) => {
@@ -331,8 +401,10 @@ impl SteamApp {
                     Ok(path) => {
                         self.download_status.clear();
                         self.add_game(&path);
-                        self.notice = "SteamSetup.exe загружен — нажмите «Запустить» (Wine)".to_string();
-                        crate::klog("steam: SteamSetup.exe загружен");
+                        self.notice = "SteamSetup.exe загружен — запускаю установщик (Wine)…".to_string();
+                        crate::klog("steam: SteamSetup.exe загружен, запуск установщика");
+                        // Сразу открываем мастер установки, чтобы не искать, как его запустить.
+                        self.launch_selected();
                     }
                     Err(e) => {
                         self.download_status.clear();
@@ -349,7 +421,7 @@ impl SteamApp {
                 self.notice = "Загрузка прервана".to_string();
                 true
             }
-            _ => false,
+            _ => changed,
         }
     }
 
@@ -395,6 +467,11 @@ impl SteamApp {
         let y = area.bottom() - 148;
         Rect::new(m.x + 236, y + 70, 200, 36)
     }
+    fn btn_open_steam(area: Rect) -> Rect {
+        let m = Self::main_rect(area);
+        let y = area.bottom() - 148;
+        Rect::new(m.x + 448, y + 70, 176, 36)
+    }
 
     fn visible_rows(&self, area: Rect) -> usize {
         let sb = Self::sidebar_rect(area);
@@ -434,6 +511,10 @@ impl SteamApp {
         }
         if Self::btn_install(area).contains(x, y) {
             self.install_steam();
+            return;
+        }
+        if Self::btn_open_steam(area).contains(x, y) {
+            self.open_steam();
             return;
         }
         if self.sel.is_some() {
@@ -672,8 +753,10 @@ impl SteamApp {
             hov(bi),
             !self.downloading,
         );
+        let bo = Self::btn_open_steam(area);
+        ui::button(c, &fonts.f13b, bo, "Открыть Steam", ui::Btn::Primary, hov(bo), true);
         if self.downloading && !self.download_status.is_empty() {
-            let clip = Rect::new(bi.right() + 12, bi.y, m.right() - bi.right() - 24, bi.h);
+            let clip = Rect::new(bi.right() + 10, bi.y, (bo.x - bi.right() - 16).max(20), bi.h);
             let shown = ui::fit_text(&fonts.f13, &self.download_status, clip.w);
             fonts.f13.draw_clip(c, clip.x, bi.y + (bi.h - fonts.f13.line_height) / 2, &shown, AMBER, Some(clip));
         }

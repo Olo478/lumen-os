@@ -451,6 +451,9 @@ impl FilesApp {
     fn back_rect(pane: Rect) -> Rect {
         Rect::new(pane.x + 8, pane.y + 6, 30, 30)
     }
+    fn btn_shortcut(pane: Rect) -> Rect {
+        Rect::new(pane.right() - 150, pane.y + 6, 142, 30)
+    }
     fn list_top(pane: Rect) -> i32 {
         pane.y + TOOLBAR_H + COLHDR_H
     }
@@ -625,7 +628,7 @@ impl FilesApp {
                     TEXT_MUTE
                 },
             );
-            let shown_path = ui::fit_left(&fonts.f15b, &self.cwd, pane.w - 64);
+            let shown_path = ui::fit_left(&fonts.f15b, &self.cwd, pane.w - 64 - 156);
             fonts.f15b.draw_clip(
                 c,
                 pane.x + 48,
@@ -634,6 +637,9 @@ impl FilesApp {
                 TEXT,
                 Some(pane),
             );
+            let sb = Self::btn_shortcut(pane);
+            let sb_hov = matches!(mouse, Some((mx, my)) if sb.contains(mx, my));
+            ui::button(c, &fonts.f13b, sb, "Создать ярлык", ui::Btn::Ghost, sb_hov, self.sel.is_some());
         } else {
             fonts.f15b.draw(
                 c,
@@ -961,6 +967,24 @@ impl FilesApp {
         }
         if Self::back_rect(pane).contains(x, y) {
             self.go_up();
+            return FilesAction::None;
+        }
+        if Self::btn_shortcut(pane).contains(x, y) {
+            if let Some(i) = self.sel {
+                if let Some(e) = self.entries.get(i).cloned() {
+                    let target = format!("file:{}", e.path.display());
+                    match crate::desktop::create_shortcut_file(&e.name, &target) {
+                        Ok(p) => {
+                            let fname = p.rsplit('/').next().unwrap_or(&p).to_string();
+                            self.notice = format!("Ярлык создан на рабочем столе: {}", fname);
+                            crate::klog(&format!("files: ярлык {}", p));
+                        }
+                        Err(err) => self.notice = format!("Не удалось создать ярлык: {}", err),
+                    }
+                }
+            } else {
+                self.notice = "Выберите файл или папку для ярлыка".to_string();
+            }
             return FilesAction::None;
         }
         if let Some(idx) = self.row_index_at(area, x, y) {

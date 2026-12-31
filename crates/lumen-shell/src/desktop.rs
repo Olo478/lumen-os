@@ -220,6 +220,164 @@ pub struct Desktop {
     cursor_drawn: Option<(i32, i32)>,
     /// Курсор сдвинулся, но сцена не изменилась — достаточно перерисовать курсор.
     pub cursor_pending: bool,
+    /// Ярлыки рабочего стола (.shortcut в /home/user/Desktop).
+    shortcuts: Vec<Shortcut>,
+    shortcuts_mtime: Option<std::time::SystemTime>,
+    shortcut_sel: Option<usize>,
+    /// Диалог выбора приложения для ярлыка.
+    shortcut_chooser: bool,
+    /// Контекстное меню рабочего стола: (x, y, индекс ярлыка под курсором).
+    ctx_menu: Option<(i32, i32, Option<usize>)>,
+}
+
+// ---------------------------------------------------------------- ярлыки ----
+
+const DESKTOP_DIR: &str = "/home/user/Desktop";
+const SC_CELL_W: i32 = 104;
+const SC_CELL_H: i32 = 108;
+
+#[derive(Clone)]
+struct Shortcut {
+    name: String,
+    /// "app:<ключ>" или "file:<путь>"
+    target: String,
+    file: String,
+    is_app: bool,
+    app: Option<AppId>,
+    path: String,
+}
+
+fn app_key(id: AppId) -> &'static str {
+    match id {
+        AppId::Files => "files",
+        AppId::Notepad => "notepad",
+        AppId::Minecraft => "minecraft",
+        AppId::Browser => "browser",
+        AppId::Steam => "steam",
+        AppId::Tasks => "tasks",
+        AppId::Graphics => "graphics",
+        AppId::Compat => "compat",
+        AppId::Settings => "settings",
+        AppId::Updates => "updates",
+        AppId::Installer => "installer",
+        AppId::Wine => "wine",
+    }
+}
+
+fn app_from_key(k: &str) -> Option<AppId> {
+    match k {
+        "files" => Some(AppId::Files),
+        "notepad" => Some(AppId::Notepad),
+        "minecraft" => Some(AppId::Minecraft),
+        "browser" => Some(AppId::Browser),
+        "steam" => Some(AppId::Steam),
+        "tasks" => Some(AppId::Tasks),
+        "graphics" => Some(AppId::Graphics),
+        "compat" => Some(AppId::Compat),
+        "settings" => Some(AppId::Settings),
+        "updates" => Some(AppId::Updates),
+        "installer" => Some(AppId::Installer),
+        "wine" => Some(AppId::Wine),
+        _ => None,
+    }
+}
+
+fn sanitize_shortcut_name(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) < 32 {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let t = s.trim().trim_end_matches(".shortcut").trim().to_string();
+    if t.is_empty() {
+        "Ярлык".to_string()
+    } else {
+        t
+    }
+}
+
+/// Создаёт файл ярлыка в /home/user/Desktop; возвращает путь к файлу.
+pub fn create_shortcut_file(name: &str, target: &str) -> Result<String, String> {
+    let _ = std::fs::create_dir_all(DESKTOP_DIR);
+    let base = sanitize_shortcut_name(name);
+    let mut cand = format!("{}/{}.shortcut", DESKTOP_DIR, base);
+    let mut n = 2;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(&cand) {
+            if !s.lines().any(|l| l.trim() == format!("target={}", target)) {
+                cand = format!("{}/{} {}.shortcut", DESKTOP_DIR, base, n);
+                n += 1;
+                if n > 99 {
+                    return Err("слишком много ярлыков с таким именем".to_string());
+                }
+                continue;
+            }
+        }
+        break;
+    }
+    let content = format!("name={}\ntarget={}\n", base, target);
+    std::fs::write(&cand, content).map_err(|e| format!("запись ярлыка: {}", e))?;
+    Ok(cand)
+}
+
+fn shortcuts_dir_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(DESKTOP_DIR).and_then(|m| m.modified()).ok()
+}
+
+fn load_shortcuts() -> Vec<Shortcut> {
+    let mut out: Vec<Shortcut> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(DESKTOP_DIR) else { return out };
+    let mut files: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .map(|x| x.eq_ignore_ascii_case("shortcut"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    for p in files {
+        let Ok(s) = std::fs::read_to_string(&p) else { continue };
+        let mut name = String::new();
+        let mut target = String::new();
+        for line in s.lines() {
+            if let Some(v) = line.strip_prefix("name=") {
+                name = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("target=") {
+                target = v.trim().to_string();
+            }
+        }
+        if name.is_empty() {
+            name = p
+                .file_stem()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Ярлык".to_string());
+        }
+        let is_app = target.starts_with("app:");
+        let app = target.strip_prefix("app:").and_then(app_from_key);
+        let path = target.strip_prefix("file:").unwrap_or("").to_string();
+        if is_app && app.is_none() {
+            continue;
+        }
+        if !is_app && path.is_empty() {
+            continue;
+        }
+        out.push(Shortcut {
+            name,
+            target,
+            file: p.to_string_lossy().to_string(),
+            is_app,
+            app,
+            path,
+        });
+    }
+    out
 }
 
 /// Центры кнопок окна (слева, как в macOS): закрыть, свернуть, развернуть.
@@ -268,6 +426,11 @@ impl Desktop {
             scene: vec![0; (w * h) as usize],
             cursor_drawn: None,
             cursor_pending: false,
+            shortcuts: load_shortcuts(),
+            shortcuts_mtime: shortcuts_dir_mtime(),
+            shortcut_sel: None,
+            shortcut_chooser: false,
+            ctx_menu: None,
         };
         d.update_clock();
         d
@@ -321,7 +484,7 @@ impl Desktop {
     fn layout_pill_rect(&self) -> Rect {
         Rect::new(self.w - 36 - 6 - 40, 5, 40, 22)
     }
-    /// Пункты меню-логотипа: О системе, Настройки, Обновления, Совместимость, Launchpad, Перезагрузить, Выключить.
+    /// Пункты меню-логотипа: О системе, Настройки, Обновления, Совместимость, Launchpad, Создать ярлык, Перезагрузить, Выключить.
     fn control_items(&self) -> Vec<(Rect, &'static str)> {
         let x = 8;
         let y = TOPBAR_H + 4;
@@ -333,12 +496,13 @@ impl Desktop {
             (Rect::new(x, y + 4 + 64, w, h), "Обновления"),
             (Rect::new(x, y + 4 + 96, w, h), "Совместимость"),
             (Rect::new(x, y + 4 + 128, w, h), "Launchpad"),
-            (Rect::new(x, y + 4 + 160, w, h), "Перезагрузить"),
-            (Rect::new(x, y + 4 + 192, w, h), "Выключить"),
+            (Rect::new(x, y + 4 + 160, w, h), "Создать ярлык"),
+            (Rect::new(x, y + 4 + 192, w, h), "Перезагрузить"),
+            (Rect::new(x, y + 4 + 224, w, h), "Выключить"),
         ]
     }
     fn control_menu_rect(&self) -> Rect {
-        Rect::new(8, TOPBAR_H + 4, 236, 4 + 7 * 32 + 4)
+        Rect::new(8, TOPBAR_H + 4, 236, 4 + 8 * 32 + 4)
     }
     /// Кнопки окна «О системе».
     fn control_menu_rects(&self) -> (Rect, Rect) {
@@ -357,36 +521,6 @@ impl Desktop {
             Rect::new(m.x + 6, m.y + 6, m.w - 12, 38),
             Rect::new(m.x + 6, m.y + 6 + 40, m.w - 12, 38),
         )
-    }
-
-    /// Карточка виджета (Little macOS): сетка 4 колонки, клик по виджету открывает приложение.
-    fn widget_rect(&self, col: i32, row: i32, colspan: i32, rows: i32) -> Rect {
-        let cell = 132;
-        let gap = 12;
-        let w = cell * colspan + gap * (colspan - 1);
-        let h = cell * rows + gap * (rows - 1);
-        let x = 26 + col * (cell + gap);
-        let y = TOPBAR_H + 26 + row * (cell + gap);
-        Rect::new(x, y, w, h)
-    }
-
-    fn widget_at(&self, x: i32, y: i32) -> Option<AppId> {
-        let zones = [
-            (self.widget_rect(0, 0, 3, 1), AppId::Browser),
-            (self.widget_rect(0, 1, 2, 1), AppId::Tasks),
-            (self.widget_rect(2, 1, 1, 1), AppId::Tasks),
-            (self.widget_rect(0, 2, 1, 1), AppId::Tasks),
-            (self.widget_rect(1, 2, 1, 1), AppId::Files),
-            (self.widget_rect(2, 2, 1, 1), AppId::Notepad),
-            (self.widget_rect(0, 3, 1, 1), AppId::Minecraft),
-            (self.widget_rect(1, 3, 2, 1), AppId::Browser),
-        ];
-        for (r, id) in zones {
-            if r.contains(x, y) {
-                return Some(id);
-            }
-        }
-        None
     }
 
     /// Сетка Launchpad: 6 колонок × 3 ряда.
@@ -850,10 +984,9 @@ impl Desktop {
             if self.launchpad_header().contains(x, y) { return 200; }
             return 201;
         }
-        let any_visible = self.windows.iter().any(|w| !w.minimized);
-        if !any_visible {
-            if let Some(id) = self.widget_at(x, y) {
-                return 600 + id as u64;
+        if self.top_visible_window_at(x, y).is_none() {
+            if let Some(i) = self.shortcut_at(x, y) {
+                return 600 + i as u64;
             }
             return 699;
         }
@@ -935,6 +1068,11 @@ impl Desktop {
                         self.drag = None;
                     }
                     true
+                } else if *code == lumen_ui::input::BTN_RIGHT {
+                    if *value == 1 {
+                        self.desktop_right_click(self.cursor_x, self.cursor_y);
+                    }
+                    true
                 } else {
                     false
                 }
@@ -946,7 +1084,11 @@ impl Desktop {
                 true
             }
             InputEvent::Key { code, value } => self.handle_key(*code, *value),
-            InputEvent::RightClick => false,
+            InputEvent::RightClick => {
+                // Правый клик по рабочему столу: контекстное меню ярлыков
+                self.desktop_right_click(self.cursor_x, self.cursor_y);
+                true
+            }
         }
     }
 
@@ -1049,6 +1191,8 @@ impl Desktop {
                 self.launchpad = false;
                 self.control_menu = false;
                 self.power_menu = false;
+                self.shortcut_chooser = false;
+                self.ctx_menu = None;
             }
         }
         if let Some(p) = open_text {
@@ -1167,6 +1311,44 @@ impl Desktop {
     }
 
     fn mouse_down_at(&mut self, x: i32, y: i32) {
+        // модальный диалог «Создать ярлык приложения»
+        if self.shortcut_chooser {
+            let apps = Self::chooser_apps();
+            for (i, id) in apps.iter().enumerate() {
+                if self.chooser_cell(i).contains(x, y) {
+                    self.shortcut_chooser = false;
+                    self.create_app_shortcut(*id);
+                    return;
+                }
+            }
+            if !self.chooser_rect().contains(x, y) {
+                self.shortcut_chooser = false;
+            }
+            return;
+        }
+        // контекстное меню рабочего стола (правый клик)
+        if let Some((_, _, target)) = self.ctx_menu {
+            for (r, label) in self.ctx_items() {
+                if r.contains(x, y) {
+                    self.ctx_menu = None;
+                    match label {
+                        "Открыть" => {
+                            if let Some(i) = target {
+                                self.open_shortcut(i);
+                            }
+                        }
+                        "Удалить ярлык" => {
+                            if let Some(i) = target {
+                                self.delete_shortcut(i);
+                            }
+                        }
+                        _ => self.shortcut_chooser = true,
+                    }
+                    return;
+                }
+            }
+            self.ctx_menu = None;
+        }
         // 0) Launchpad открыт — только он и верхняя панель
         if self.launchpad {
             if y < TOPBAR_H {
@@ -1194,6 +1376,7 @@ impl Desktop {
                         "Обновления" => self.open_app(AppId::Updates),
                         "Совместимость" => self.open_app(AppId::Compat),
                         "Launchpad" => self.launchpad = true,
+                        "Создать ярлык" => self.shortcut_chooser = true,
                         "Перезагрузить" => self.power_action(false),
                         _ => self.power_action(true),
                     }
@@ -1249,12 +1432,26 @@ impl Desktop {
             }
             return;
         }
-        // 5) виджеты (когда нет видимых окон)
-        if !self.windows.iter().any(|w| !w.minimized) {
-            if let Some(id) = self.widget_at(x, y) {
-                self.open_app(id);
+        // 5) ярлыки рабочего стола (под окнами)
+        if self.top_visible_window_at(x, y).is_none() {
+            if let Some(i) = self.shortcut_at(x, y) {
+                let now = Instant::now();
+                let double = self
+                    .last_click
+                    .map(|(t, lx, ly)| {
+                        now.duration_since(t) < Duration::from_millis(700)
+                            && (lx - x).abs() <= 6
+                            && (ly - y).abs() <= 6
+                    })
+                    .unwrap_or(false);
+                self.last_click = Some((now, x, y));
+                self.shortcut_sel = Some(i);
+                if double {
+                    self.open_shortcut(i);
+                }
+                return;
             }
-            return;
+            self.shortcut_sel = None;
         }
         // 6) окна (сверху вниз)
         let n = self.windows.len();
@@ -1426,7 +1623,20 @@ impl Desktop {
     /// Проверяет фоновые процессы приложений; true — нужна перерисовка.
     pub fn poll_apps(&mut self) -> bool {
         let mut dirty = false;
+        // Ярлыки на рабочем столе могли создать/удалить из «Файлов» или извне.
+        let m = shortcuts_dir_mtime();
+        if m != self.shortcuts_mtime {
+            self.shortcuts_mtime = m;
+            self.shortcuts = load_shortcuts();
+            if let Some(i) = self.shortcut_sel {
+                if i >= self.shortcuts.len() {
+                    self.shortcut_sel = None;
+                }
+            }
+            dirty = true;
+        }
         let mut wallpaper_req: Option<usize> = None;
+        let mut wine_req: Option<String> = None;
         let mut reboot_req = false;
         for win in self.windows.iter_mut() {
             match &mut win.state {
@@ -1477,6 +1687,10 @@ impl Desktop {
                     if s.poll() {
                         dirty = true;
                     }
+                    // Автозапуск установщика Steam после загрузки или кнопка «Открыть Steam».
+                    if let Some(p) = s.wine_request.take() {
+                        wine_req = Some(p);
+                    }
                 }
                 AppState::Updates(u) => {
                     if u.poll() {
@@ -1501,6 +1715,10 @@ impl Desktop {
         }
         if let Some(idx) = wallpaper_req {
             self.set_wallpaper(idx);
+            dirty = true;
+        }
+        if let Some(p) = wine_req {
+            self.open_wine_with(&p);
             dirty = true;
         }
         if reboot_req {
@@ -1528,9 +1746,8 @@ impl Desktop {
         self.canvas.px.copy_from_slice(&self.bg_cache);
 
         if !self.launchpad {
-            if !self.windows.iter().any(|w| !w.minimized) {
-                self.draw_widgets();
-            } else {
+            self.draw_shortcuts();
+            if self.windows.iter().any(|w| !w.minimized) {
                 self.draw_windows();
             }
         }
@@ -1548,6 +1765,12 @@ impl Desktop {
         }
         if self.power_menu {
             self.draw_power_menu();
+        }
+        if self.ctx_menu.is_some() {
+            self.draw_ctx_menu();
+        }
+        if self.shortcut_chooser {
+            self.draw_shortcut_chooser();
         }
         // Копируем сцену без курсора в кэш, затем рисуем курсор поверх.
         self.scene.copy_from_slice(&self.canvas.px);
@@ -1587,170 +1810,276 @@ impl Desktop {
         self.cursor_pending = false;
     }
 
-    fn draw_widgets(&mut self) {
+    // ---------- ярлыки рабочего стола ----------
+
+    fn shortcut_cell(&self, i: usize) -> Rect {
+        let cols = ((self.w - 28) / SC_CELL_W).max(1);
+        let col = i as i32 % cols;
+        let row = i as i32 / cols;
+        Rect::new(14 + col * SC_CELL_W, TOPBAR_H + 14 + row * SC_CELL_H, SC_CELL_W, SC_CELL_H)
+    }
+
+    fn shortcut_at(&self, x: i32, y: i32) -> Option<usize> {
+        for i in 0..self.shortcuts.len() {
+            if self.shortcut_cell(i).contains(x, y) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn reload_shortcuts(&mut self) {
+        self.shortcuts = load_shortcuts();
+        self.shortcuts_mtime = shortcuts_dir_mtime();
+        if let Some(i) = self.shortcut_sel {
+            if i >= self.shortcuts.len() {
+                self.shortcut_sel = None;
+            }
+        }
+    }
+
+    fn create_app_shortcut(&mut self, id: AppId) {
+        let name = app_name(id);
+        let target = format!("app:{}", app_key(id));
+        match create_shortcut_file(name, &target) {
+            Ok(path) => crate::klog(&format!("shortcuts: создан ярлык {}", path)),
+            Err(e) => crate::klog(&format!("shortcuts: ошибка: {}", e)),
+        }
+        self.reload_shortcuts();
+    }
+
+    fn delete_shortcut(&mut self, idx: usize) {
+        let Some(sc) = self.shortcuts.get(idx) else { return };
+        let file = sc.file.clone();
+        match std::fs::remove_file(&file) {
+            Ok(()) => crate::klog(&format!("shortcuts: удалён ярлык {}", file)),
+            Err(e) => crate::klog(&format!("shortcuts: не удалось удалить {}: {}", file, e)),
+        }
+        self.shortcut_sel = None;
+        self.reload_shortcuts();
+    }
+
+    fn open_files_at(&mut self, path: &str) {
+        if self.win_index(AppId::Files).is_none() {
+            self.open_app(AppId::Files);
+        } else {
+            self.focus_app(AppId::Files);
+        }
+        if let Some(i) = self.win_index(AppId::Files) {
+            if let AppState::Files(f) = &mut self.windows[i].state {
+                f.navigate(path);
+            }
+        }
+    }
+
+    fn open_shortcut_path(&mut self, path: &str) {
+        let p = std::path::Path::new(path);
+        if p.is_dir() {
+            self.open_files_at(path);
+            return;
+        }
+        let ext = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "html" | "htm" => self.open_browser_with(path),
+            "deb" => self.install_deb_with(path),
+            "exe" => self.open_wine_with(path),
+            _ => self.open_notepad_with(path),
+        }
+    }
+
+    fn open_shortcut(&mut self, idx: usize) {
+        let Some(sc) = self.shortcuts.get(idx).cloned() else { return };
+        if let Some(id) = sc.app {
+            self.open_app(id);
+        } else if !sc.path.is_empty() {
+            self.open_shortcut_path(&sc.path);
+        }
+        let _ = sc.target;
+    }
+
+    fn desktop_right_click(&mut self, x: i32, y: i32) {
+        if self.launchpad || self.shortcut_chooser || y < TOPBAR_H {
+            return;
+        }
+        if self.control_menu || self.power_menu {
+            self.control_menu = false;
+            self.power_menu = false;
+            return;
+        }
+        if self.dock_index_at(x, y).is_some() {
+            return;
+        }
+        if self.top_visible_window_at(x, y).is_some() {
+            return;
+        }
+        let target = self.shortcut_at(x, y);
+        self.shortcut_sel = target;
+        self.ctx_menu = Some((x, y, target));
+    }
+
+    fn ctx_menu_geom(&self) -> Option<(Rect, Vec<(Rect, &'static str)>)> {
+        let (mx, my, target) = self.ctx_menu?;
+        let labels: Vec<&'static str> = if target.is_some() {
+            vec!["Открыть", "Удалить ярлык"]
+        } else {
+            vec!["Создать ярлык приложения…"]
+        };
+        let w = 224;
+        let hh = 8 + labels.len() as i32 * 32 + 4;
+        let x = mx.min(self.w - w - 10).max(10);
+        let y = my.min(self.h - hh - 10).max(TOPBAR_H + 4);
+        let items: Vec<(Rect, &'static str)> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (Rect::new(x + 4, y + 4 + i as i32 * 32, w - 8, 30), *l))
+            .collect();
+        Some((Rect::new(x, y, w, hh), items))
+    }
+
+    fn ctx_items(&self) -> Vec<(Rect, &'static str)> {
+        self.ctx_menu_geom().map(|(_, it)| it).unwrap_or_default()
+    }
+
+    fn draw_ctx_menu(&mut self) {
+        let Some((m, items)) = self.ctx_menu_geom() else { return };
+        self.canvas.round_rect_a(Rect::new(m.x, m.y + 4, m.w, m.h), 14.0, 0x000000, 0.35);
+        self.canvas.round_rect_a(m, 12.0, SURFACE_2, 0.97);
+        self.canvas.round_rect_stroke(m, 12.0, BORDER, 1.0);
         let mouse = (self.cursor_x, self.cursor_y);
-        let now = clock::now_local();
-        let (yy, mm, dd) = clock::ymd_local(now);
-        let f = &self.fonts;
-        let red = 0xE5484D;
-
-        // --- виджет 1: погода (3×1) ---
-        let r = self.widget_rect(0, 0, 3, 1);
-        let hov = r.contains(mouse.0, mouse.1);
-        self.canvas.round_rect_a(Rect::new(r.x, r.y + 4, r.w, r.h), 24.0, 0x000000, 0.30);
-        self.canvas.round_rect_a(r, 24.0, 0x21315C, 0.92);
-        self.canvas.glow(r.x as f32 + 30.0, r.y as f32 + 20.0, 110.0, 0x4A7FE8, 0.35);
-        self.canvas.round_rect_stroke_a(r, 24.0, if hov { ACCENT } else { 0x44557A }, 1.0, 0.8);
-        f.f13b.draw_clip(&mut self.canvas, r.x + 20, r.y + 14, "МОСКВА", TEXT_DIM, Some(r));
-        f.f30b.draw_clip(&mut self.canvas, r.x + 20, r.y + 30, "23°", TEXT, Some(r));
-        f.f15.draw_clip(&mut self.canvas, r.x + 108, r.y + 42, "Ясно · ночь", TEXT_DIM, Some(r));
-        f.f13.draw_clip(&mut self.canvas, r.x + 20, r.y + 86, "ВЛАЖНОСТЬ 68%   ВЕТЕР 6 км/ч   ЗАКАТ 16:42", TEXT_MUTE, Some(r));
-        self.canvas.circle(r.x as f32 + r.w as f32 - 58.0, r.y as f32 + 56.0, 26.0, AMBER);
-        self.canvas.circle(r.x as f32 + r.w as f32 - 48.0, r.y as f32 + 50.0, 24.0, 0x21315C);
-
-        // --- виджет 2: календарь (2×1) ---
-        let r = self.widget_rect(0, 1, 2, 1);
-        let hov = r.contains(mouse.0, mouse.1);
-        self.canvas.round_rect_a(Rect::new(r.x, r.y + 4, r.w, r.h), 18.0, 0x000000, 0.30);
-        self.canvas.round_rect_a(r, 18.0, 0xE9EEF8, 0.96);
-        self.canvas.round_rect_stroke_a(r, 18.0, if hov { ACCENT } else { 0xFFFFFF }, 1.0, 0.5);
-        let dark = 0x1A2238;
-        let head = format!("{} {}", clock::month_name_nom(mm), yy);
-        let hw = f.f13b.text_width(&head);
-        f.f13b.draw(&mut self.canvas, r.x + (r.w - hw) / 2, r.y + 8, &head, red);
-        let col_w = 34;
-        let start_x = r.x + (r.w - col_w * 7) / 2;
-        for (c, name) in clock::WEEKDAYS_MON.iter().enumerate() {
-            let cell = Rect::new(start_x + c as i32 * col_w, r.y + 28, col_w, 16);
-            f.f13.draw_centered(&mut self.canvas, cell, r.y + 28, name, 0x8A93A6);
-        }
-        let wd: usize = clock::weekday_mon0(yy, mm, 1);
-        let ndays = clock::days_in_month(yy, mm);
-        // сокращаем отступ, чтобы 6 недель влезли в высоту
-        let row_h = 15;
-        let top_days = r.y + 46;
-        for d in 1..=ndays {
-            let idx = wd + d as usize - 1;
-            let (col, row) = (idx % 7, idx / 7);
-            let cx = start_x + col as i32 * col_w + col_w / 2;
-            let cy = top_days + row as i32 * row_h;
-            let is_today = dd == d;
-            if is_today {
-                self.canvas.circle(cx as f32, cy as f32 + 7.0, 8.0, red);
+        for (r, label) in items {
+            let hov = r.contains(mouse.0, mouse.1);
+            if hov {
+                self.canvas.round_rect(r, 8.0, SURFACE_3);
             }
-            let txt = format!("{}", d);
-            let tw = f.f13.text_width(&txt);
-            f.f13.draw(&mut self.canvas, cx - tw / 2, cy, &txt, if is_today { 0xFFFFFF } else { dark });
-        }
-
-        // --- виджет 3: часы (1×1) ---
-        let r = self.widget_rect(2, 1, 1, 1);
-        let hov = r.contains(mouse.0, mouse.1);
-        self.canvas.round_rect_a(Rect::new(r.x, r.y + 4, r.w, r.h), 18.0, 0x000000, 0.30);
-        self.canvas.round_rect_a(r, 18.0, 0x0D1524, 0.94);
-        self.canvas.round_rect_stroke_a(r, 18.0, if hov { ACCENT } else { 0x3A4A6B }, 1.0, 0.8);
-        let msk = "МОСКВА";
-        let mw = f.f13b.text_width(msk);
-        f.f13b.draw_clip(&mut self.canvas, r.x + (r.w - mw) / 2, r.y + 12, msk, TEXT_DIM, Some(r));
-        let tw = f.f30b.text_width(&self.time_text);
-        let tshown = if tw > r.w - 12 { &self.time_text[..] } else { &self.time_text[..] };
-        let _ = tshown;
-        let tx = r.x + (r.w - tw.min(r.w - 8)) / 2;
-        f.f30b.draw_clip(&mut self.canvas, tx.max(r.x + 4), r.y + 34, &self.time_text, TEXT, Some(r));
-        let wd = clock::fmt_date_full(now);
-        let wshown = ui::fit_text(&f.f13, &wd, r.w - 16);
-        f.f13.draw_clip(&mut self.canvas, r.x + 8, r.y + r.h - 28, &wshown, TEXT_DIM, Some(r));
-
-        // --- виджет 4: система (1×1) ---
-        let r = self.widget_rect(0, 2, 1, 1);
-        let hov = r.contains(mouse.0, mouse.1);
-        self.canvas.round_rect_a(Rect::new(r.x, r.y + 4, r.w, r.h), 18.0, 0x000000, 0.30);
-        self.canvas.round_rect_a(r, 18.0, SURFACE, 0.94);
-        self.canvas.round_rect_stroke_a(r, 18.0, if hov { ACCENT_DIM } else { BORDER_SOFT }, 1.0, 0.8);
-        let (total, avail) = taskmgr::read_meminfo();
-        let used = total.saturating_sub(avail);
-        let pct = if total > 0 { used as f32 * 100.0 / total as f32 } else { 0.0 };
-        let cpu_pct = (taskmgr::read_loadavg() / taskmgr::cpu_count() as f32 * 100.0).clamp(0.0, 100.0);
-        f.f13b.draw_clip(&mut self.canvas, r.x + 12, r.y + 10, "СИСТЕМА", TEXT_MUTE, Some(r));
-        f.f13.draw_clip(&mut self.canvas, r.x + 12, r.y + 30, &format!("ЦП  {:.0}%", cpu_pct), TEXT_DIM, Some(r));
-        self.canvas.round_rect(Rect::new(r.x + 12, r.y + 48, r.w - 24, 5), 2.5, SURFACE_3);
-        self.canvas.round_rect(Rect::new(r.x + 12, r.y + 48, (((r.w - 24) as f32) * cpu_pct / 100.0).max(3.0) as i32, 5), 2.5, ACCENT);
-        f.f13.draw_clip(&mut self.canvas, r.x + 12, r.y + 60, &format!("Память {:.0}%", pct), TEXT_DIM, Some(r));
-        self.canvas.round_rect(Rect::new(r.x + 12, r.y + 78, r.w - 24, 5), 2.5, SURFACE_3);
-        self.canvas.round_rect(Rect::new(r.x + 12, r.y + 78, (((r.w - 24) as f32) * pct / 100.0).max(3.0) as i32, 5), 2.5, if pct < 70.0 { MINT } else { AMBER });
-        f.f13.draw_clip(&mut self.canvas, r.x + 12, r.y + 90, &format!("{} процессов", taskmgr::count_procs()), TEXT_MUTE, Some(r));
-        f.f13.draw_clip(&mut self.canvas, r.x + 12, r.y + 108, &format!("Аптайм {}", clock::fmt_duration(taskmgr::read_uptime())), TEXT_MUTE, Some(r));
-
-        // --- виджет 5: файлы (1×1) ---
-        let r = self.widget_rect(1, 2, 1, 1);
-        let hov = r.contains(mouse.0, mouse.1);
-        self.canvas.round_rect_a(Rect::new(r.x, r.y + 4, r.w, r.h), 18.0, 0x000000, 0.30);
-        self.canvas.round_rect_a(r, 18.0, SURFACE, 0.94);
-        self.canvas.round_rect_stroke_a(r, 18.0, if hov { ACCENT_DIM } else { BORDER_SOFT }, 1.0, 0.8);
-        f.f13b.draw_clip(&mut self.canvas, r.x + 12, r.y + 10, "ФАЙЛЫ", TEXT_MUTE, Some(r));
-        let items = [
-            ("Документы", "/home/user/Documents"),
-            ("Загрузки", "/home/user/Downloads"),
-            ("Minecraft", "/home/user/.minecraft"),
-        ];
-        for (i, (name, path)) in items.iter().enumerate() {
-            let iy = r.y + 34 + i as i32 * 30;
-            let cnt = std::fs::read_dir(path).map(|rd| rd.count()).unwrap_or(0);
-            if i == 2 {
-                icons::minecraft_icon(&mut self.canvas, r.x as f32 + 24.0, iy as f32 + 10.0, 20.0);
+            let col = if label == "Удалить ярлык" {
+                if hov { DANGER } else { TEXT_DIM }
+            } else if hov {
+                TEXT
             } else {
-                icons::folder(&mut self.canvas, r.x as f32 + 24.0, iy as f32 + 10.0, 20.0);
+                TEXT_DIM
+            };
+            let ty = r.y + (r.h - self.fonts.f15.line_height) / 2;
+            self.fonts.f15.draw(&mut self.canvas, r.x + 10, ty, label, col);
+        }
+    }
+
+    fn chooser_apps() -> Vec<AppId> {
+        vec![
+            AppId::Files,
+            AppId::Notepad,
+            AppId::Minecraft,
+            AppId::Browser,
+            AppId::Steam,
+            AppId::Tasks,
+            AppId::Graphics,
+            AppId::Compat,
+            AppId::Settings,
+            AppId::Updates,
+            AppId::Installer,
+        ]
+    }
+
+    fn chooser_rect(&self) -> Rect {
+        let w = 640.min(self.w - 80);
+        let h = 420.min(self.h - 120);
+        Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h)
+    }
+
+    fn chooser_cell(&self, i: usize) -> Rect {
+        let r = self.chooser_rect();
+        let cols = 4;
+        let cw = (r.w - 32) / cols;
+        let ch = 104;
+        Rect::new(r.x + 16 + (i as i32 % cols) * cw, r.y + 72 + (i as i32 / cols) * ch, cw, ch)
+    }
+
+    fn draw_shortcut_chooser(&mut self) {
+        self.canvas.fill_rect_a(0, 0, self.w, self.h, 0x060A14, 0.72);
+        let r = self.chooser_rect();
+        self.canvas.round_rect_a(Rect::new(r.x, r.y + 6, r.w, r.h), 20.0, 0x000000, 0.35);
+        self.canvas.round_rect_a(r, 18.0, SURFACE_2, 0.98);
+        self.canvas.round_rect_stroke(r, 18.0, BORDER, 1.0);
+        let title = "Создать ярлык приложения";
+        let tw = self.fonts.f22b.text_width(title);
+        self.fonts.f22b.draw(&mut self.canvas, r.x + (r.w - tw) / 2, r.y + 16, title, TEXT);
+        let hint = "Выберите приложение — ярлык появится на рабочем столе (Esc — отмена)";
+        let hw = self.fonts.f13.text_width(hint);
+        self.fonts.f13.draw(&mut self.canvas, r.x + (r.w - hw) / 2, r.y + 46, hint, TEXT_MUTE);
+        let mouse = (self.cursor_x, self.cursor_y);
+        for (i, id) in Self::chooser_apps().iter().enumerate() {
+            let cell = self.chooser_cell(i);
+            if cell.bottom() > r.bottom() - 8 {
+                break;
             }
-            f.f13.draw_clip(&mut self.canvas, r.x + 40, iy, name, TEXT, Some(r));
-            f.f13.draw_clip(&mut self.canvas, r.x + 40, iy + 13, &format!("{} объектов", cnt), TEXT_MUTE, Some(r));
+            let hov = cell.contains(mouse.0, mouse.1);
+            if hov {
+                self.canvas.round_rect(cell, 12.0, SURFACE_3);
+            }
+            let cx = (cell.x + cell.w / 2) as f32;
+            let cy = (cell.y + 38) as f32;
+            draw_app_icon(&mut self.canvas, *id, cx, cy, 56.0);
+            let name = app_name(*id);
+            let nw = self.fonts.f15b.text_width(name);
+            self.fonts.f15b.draw(
+                &mut self.canvas,
+                cell.x + (cell.w - nw) / 2,
+                cell.y + 78,
+                name,
+                if hov { TEXT } else { TEXT_DIM },
+            );
         }
+    }
 
-        // --- виджет 6: заметки (1×1) ---
-        let r = self.widget_rect(2, 2, 1, 1);
-        let hov = r.contains(mouse.0, mouse.1);
-        self.canvas.round_rect_a(Rect::new(r.x, r.y + 4, r.w, r.h), 18.0, 0x000000, 0.30);
-        self.canvas.round_rect_a(r, 18.0, 0x1A2740, 0.90);
-        self.canvas.round_rect_stroke_a(r, 18.0, if hov { MINT } else { 0x3A4A6B }, 1.0, 0.8);
-        f.f13b.draw_clip(&mut self.canvas, r.x + 12, r.y + 10, "ЗАМЕТКИ", MINT, Some(r));
-        let notes = ["Ctrl+S — сохранить", "Ctrl+O — открыть", "Ctrl+N — новый", "Enter · Tab"];
-        for (i, n) in notes.iter().enumerate() {
-            let shown = ui::fit_text(&f.f13, n, r.w - 24);
-            f.f13.draw_clip(&mut self.canvas, r.x + 12, r.y + 34 + i as i32 * 20, &shown, TEXT_DIM, Some(r));
+    fn draw_shortcuts(&mut self) {
+        let mouse = (self.cursor_x, self.cursor_y);
+        let n = self.shortcuts.len();
+        for i in 0..n {
+            let sc = self.shortcuts[i].clone();
+            let cell = self.shortcut_cell(i);
+            if cell.bottom() > self.h - DOCK_H - 12 {
+                break;
+            }
+            let selected = self.shortcut_sel == Some(i);
+            let hov = cell.contains(mouse.0, mouse.1);
+            if selected || hov {
+                self.canvas.round_rect_a(
+                    Rect::new(cell.x + 6, cell.y + 2, cell.w - 12, 78),
+                    12.0,
+                    0xFFFFFF,
+                    if selected { 0.22 } else { 0.10 },
+                );
+            }
+            let cx = cell.x as f32 + cell.w as f32 / 2.0;
+            let cy = cell.y as f32 + 38.0;
+            if sc.is_app {
+                if let Some(id) = sc.app {
+                    draw_app_icon(&mut self.canvas, id, cx, cy, 46.0);
+                }
+            } else {
+                let p = std::path::Path::new(&sc.path);
+                if p.is_dir() {
+                    icons::folder(&mut self.canvas, cx, cy, 44.0);
+                } else {
+                    icons::file_icon(&mut self.canvas, cx, cy, 44.0, 0xBFD0EA);
+                }
+            }
+            // значок ярлыка (стрелка в углу)
+            let arrow = Rect::new(cell.x + cell.w / 2 + 12, cell.y + 52, 18, 18);
+            self.canvas.round_rect(arrow, 5.0, 0x0E1B2C);
+            self.canvas.round_rect_stroke(arrow, 5.0, 0x9DB8E8, 1.0);
+            self.canvas.line(arrow.x + 5, arrow.y + 13, arrow.x + 13, arrow.y + 5, 0xE9EEF8);
+            self.canvas.line(arrow.x + 8, arrow.y + 5, arrow.x + 13, arrow.y + 5, 0xE9EEF8);
+            self.canvas.line(arrow.x + 13, arrow.y + 5, arrow.x + 13, arrow.y + 10, 0xE9EEF8);
+            let shown = ui::fit_text(&self.fonts.f13, &sc.name, cell.w - 8);
+            let tw = self.fonts.f13.text_width(&shown);
+            let tx = cell.x + (cell.w - tw) / 2;
+            let ty = cell.y + 84;
+            self.fonts.f13.draw(&mut self.canvas, tx + 1, ty + 1, &shown, 0x0A1020);
+            self.fonts.f13.draw(&mut self.canvas, tx, ty, &shown, 0xF2F6FF);
         }
-
-        // --- виджет 7: Minecraft (1×1) ---
-        let r = self.widget_rect(0, 3, 1, 1);
-        let hov = r.contains(mouse.0, mouse.1);
-        self.canvas.round_rect_a(Rect::new(r.x, r.y + 4, r.w, r.h), 18.0, 0x000000, 0.30);
-        self.canvas.round_rect_a(r, 18.0, 0x1C2B3F, 0.94);
-        self.canvas.round_rect_stroke_a(r, 18.0, if hov { 0x62C168 } else { 0x3A4A6B }, 1.0, 0.8);
-        icons::minecraft_icon(&mut self.canvas, r.x as f32 + r.w as f32 / 2.0, r.y as f32 + 42.0, 46.0);
-        let title = "Minecraft";
-        let tw = f.f15b.text_width(title);
-        f.f15b.draw_clip(&mut self.canvas, r.x + (r.w - tw) / 2, r.y + 70, title, TEXT, Some(r));
-        let sub = "Java 17 · demo";
-        let sw = f.f13.text_width(sub);
-        f.f13.draw_clip(&mut self.canvas, r.x + (r.w - sw) / 2, r.y + 92, sub, TEXT_DIM, Some(r));
-        let hint = "Открыть";
-        let hw2 = f.f13.text_width(hint);
-        f.f13.draw_clip(&mut self.canvas, r.x + (r.w - hw2) / 2, r.y + 112, hint, ACCENT, Some(r));
-
-        // --- виджет 8: браузер (2×1) ---
-        let r = self.widget_rect(1, 3, 2, 1);
-        let hov = r.contains(mouse.0, mouse.1);
-        self.canvas.round_rect_a(Rect::new(r.x, r.y + 4, r.w, r.h), 22.0, 0x000000, 0.30);
-        self.canvas.round_rect_a(r, 22.0, SURFACE, 0.94);
-        self.canvas.round_rect_stroke_a(r, 22.0, if hov { ACCENT_DIM } else { BORDER_SOFT }, 1.0, 0.8);
-        icons::browser_icon(&mut self.canvas, r.x as f32 + 42.0, r.y as f32 + 46.0, 46.0);
-        f.f15b.draw_clip(&mut self.canvas, r.x + 74, r.y + 24, "Браузер", TEXT, Some(r));
-        f.f13.draw_clip(&mut self.canvas, r.x + 74, r.y + 44, "lumen://start · lumen://guide", TEXT_DIM, Some(r));
-        f.f13.draw_clip(&mut self.canvas, r.x + 74, r.y + 62, "и HTML-файлы с диска", TEXT_MUTE, Some(r));
-        let bw = f.f13b.text_width("Открыть") + 34;
-        let btn = Rect::new(r.x + 74, r.y + 86, bw, 26);
-        self.canvas.round_rect(btn, 13.0, if hov { 0x86ADFF } else { ACCENT });
-        let label = "Открыть";
-        let lw = f.f13b.text_width(label);
-        f.f13b.draw(&mut self.canvas, btn.x + (btn.w - lw) / 2, btn.y + (btn.h - f.f13b.line_height) / 2, label, ACCENT_TEXT);
     }
 
     fn draw_launchpad(&mut self) {
@@ -1818,6 +2147,10 @@ impl Desktop {
                 "Launchpad" => {
                     icons::launchpad_icon(&mut self.canvas, r.x as f32 + 20.0, r.y as f32 + 15.0, 20.0);
                     self.fonts.f15.draw(&mut self.canvas, r.x + 40, y, "Launchpad", col);
+                }
+                "Создать ярлык" => {
+                    icons::tile(&mut self.canvas, r.x as f32 + 20.0, r.y as f32 + 15.0, 15.0, if hov { ACCENT } else { ACCENT_DIM });
+                    self.fonts.f15.draw(&mut self.canvas, r.x + 40, y, "Создать ярлык", col);
                 }
                 "Перезагрузить" => {
                     icons::reload_icon(&mut self.canvas, r.x as f32 + 20.0, r.y as f32 + 15.0, 18.0, col);
