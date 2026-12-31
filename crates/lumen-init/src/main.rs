@@ -581,6 +581,12 @@ fn overlay_walk(root: &Path, dir: &Path, dst: &Path, count: &mut usize) -> Resul
             if let Ok(meta) = fs::metadata(&path) {
                 let _ = fs::set_permissions(&tmp, meta.permissions());
             }
+            // /init — программа PID 1: даже если в пакете она пришла без +x,
+            // система должна остаться загружаемой.
+            if rel == Path::new("init") {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+            }
             fs::rename(&tmp, &target)
                 .map_err(|e| format!("замена {}: {}", target.display(), e))?;
             *count += 1;

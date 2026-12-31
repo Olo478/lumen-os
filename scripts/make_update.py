@@ -68,7 +68,7 @@ def main():
             ti.gname = "root"
             if os.path.isdir(full):
                 ti.mode = 0o755
-            elif rel in exec_names or rel.startswith("bin/"):
+            elif rel in exec_names or rel == "init" or rel.startswith("bin/"):
                 ti.mode = 0o755
             else:
                 ti.mode = 0o644

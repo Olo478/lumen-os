@@ -952,8 +952,10 @@ fn run_install(dev: &str, uefi: bool, tx: &mpsc::Sender<Msg>) -> Result<(), Stri
     write_mbr(dev, &part)?;
 
     let _ = tx.send(Msg::Progress(10.0, "Форматирование раздела в ext4…".to_string()));
+    // ^64bit: загрузчик syslinux 6.04 умеет читать только 32-байтные дескрипторы
+    // групп ext4, а по умолчанию mke2fs создаёт 64-битную ФС.
     let out = Command::new("/sbin/mkfs.ext4")
-        .args(["-F", "-L", "LUMEN_ROOT", &part])
+        .args(["-F", "-O", "^64bit", "-L", "LUMEN_ROOT", &part])
         .output()
         .map_err(|e| format!("mkfs.ext4: {}", e))?;
     if !out.status.success() {
@@ -1086,11 +1088,15 @@ fn install_to_target(
     target: &str,
     tx: &mpsc::Sender<Msg>,
 ) -> Result<(), String> {
+    // /boot создаём до копирования системы, чтобы его inode и файлы загрузчика
+    // попали в начало диска (первые группы ext4), куда гарантированно достаёт syslinux.
+    let boot = Path::new(target).join("boot");
+    fs::create_dir_all(&boot).map_err(|e| format!("создание /boot: {}", e))?;
+
     copy_system(target, tx)?;
 
     // --- загрузочные файлы ---
     let _ = tx.send(Msg::Progress(82.0, "Установка загрузчика…".to_string()));
-    let boot = Path::new(target).join("boot");
     fs::create_dir_all(&boot).map_err(|e| format!("создание /boot: {}", e))?;
     for (src, dst_name) in [
         ("/usr/share/lumen/install/vmlinuz", "vmlinuz"),
