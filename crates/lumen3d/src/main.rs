@@ -20,6 +20,7 @@ const KEY_A: u16 = 30;
 const KEY_D: u16 = 32;
 const KEY_W: u16 = 17;
 const KEY_R: u16 = 19;
+const MOUSE_LEFT: u16 = 272;
 
 const FONT_30B: &[u8] = include_bytes!("../../../assets/font_30b.bin");
 const FONT_22B: &[u8] = include_bytes!("../../../assets/font_22b.bin");
@@ -594,6 +595,20 @@ impl Game {
         }
         false
     }
+    /// Клик левой кнопкой мыши: на стартовом экране и экране «Игра окончена» —
+    /// начать/сыграть ещё раз, в игре — прыжок.
+    fn on_mouse_click(&mut self) -> bool {
+        match self.state {
+            GState::Intro | GState::Over => self.reset(),
+            GState::Playing => {
+                if self.on_ground {
+                    self.vy = 5.7;
+                    self.on_ground = false;
+                }
+            }
+        }
+        false
+    }
     fn update(&mut self, dt: f32) {
         self.t += dt;
         self.flash = (self.flash - dt).max(0.0);
@@ -731,7 +746,7 @@ fn draw_intro(c: &mut Canvas, w: i32, h: i32, f30b: &Font, f22b: &Font, f17b: &F
         0x9fc2e0,
     );
     f13.draw_centered(c, pr, pr.y + 140, "Пробел  /  ↑  /  W  — прыжок", 0x9fc2e0);
-    f22b.draw_centered(c, pr, pr.y + 186, "Enter — начать  ·  Esc — выход", 0xffe082);
+    f22b.draw_centered(c, pr, pr.y + 186, "Enter или клик — начать  ·  Esc — выход", 0xffe082);
     let _ = h;
 }
 
@@ -759,7 +774,7 @@ fn draw_over(
         &format!("Очки: {}   ·   Лучший результат: {}", score, best),
         0xe9f2fb,
     );
-    f22b.draw_centered(c, pr, pr.y + 140, "Enter — сыграть ещё  ·  Esc — выход", 0xffe082);
+    f22b.draw_centered(c, pr, pr.y + 140, "Enter или клик — ещё раз  ·  Esc — выход", 0xffe082);
     let _ = (h, f13);
 }
 
@@ -899,7 +914,7 @@ impl Game {
                 let lv = format!("ЖИЗНИ  {}", self.lives.max(0));
                 let tw = f22b.text_width(&lv);
                 f22b.draw(c, w - 20 - tw, 16, &lv, 0xeaf5ff);
-                let hint = "← → / A D — маневр  ·  Пробел / ↑ — прыжок  ·  Esc — выход";
+                let hint = "← → / A D — маневр  ·  Пробел / ↑ / клик — прыжок  ·  Esc — выход";
                 let hw = f13.text_width(hint);
                 f13.draw(c, (w - hw) / 2, h - 26, hint, 0x9fb7cc);
             }
@@ -944,10 +959,18 @@ fn main() {
         let events = input.poll(16);
         let mut quit = false;
         for ev in &events {
-            if let InputEvent::Key { code, value } = ev {
-                if game.on_key(*code, *value) {
-                    quit = true;
+            match ev {
+                InputEvent::Key { code, value } => {
+                    if game.on_key(*code, *value) {
+                        quit = true;
+                    }
                 }
+                InputEvent::MouseButton { code, value } => {
+                    if *code == MOUSE_LEFT && *value == 1 && game.on_mouse_click() {
+                        quit = true;
+                    }
+                }
+                _ => {}
             }
         }
         if quit {

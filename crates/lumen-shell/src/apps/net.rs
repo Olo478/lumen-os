@@ -306,9 +306,22 @@ fn arp_has(ip: &str) -> bool {
     false
 }
 
+/// Ошибка HTTP(S)-проверки: код выхода curl и текст ошибки.
+struct HttpFail {
+    code: i32,
+    text: String,
+}
+
+/// Похожа ли ошибка на проблему с DNS (имя не разрешается).
+fn is_dns_fail(f: &HttpFail) -> bool {
+    f.code == 6
+        || f.text.contains("Could not resolve")
+        || f.text.contains("Resolving timed out")
+}
+
 /// HTTP(S)-проверка: curl запрашивает URL и возвращает HTTP-код ответа.
 /// При ошибке TLS/сертификата (сбиты часы) синхронизирует время и повторяет запрос.
-fn http_check(url: &str) -> Result<u16, String> {
+fn http_check(url: &str) -> Result<u16, HttpFail> {
     let agent = "LumenOS-netcheck/1.0";
     let run_curl = || {
         Command::new("/usr/bin/curl")
@@ -348,30 +361,75 @@ fn http_check(url: &str) -> Result<u16, String> {
             if code > 0 {
                 Ok(code)
             } else {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
                 let rc = o.status.code().unwrap_or(-1);
-                Err(if err.is_empty() {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let first = err.lines().next().unwrap_or("").trim().to_string();
+                let text = if first.is_empty() {
                     format!("curl: код выхода {}", rc)
                 } else {
-                    err.lines().next().unwrap_or("").to_string()
-                })
+                    first
+                };
+                Err(HttpFail { code: rc, text })
             }
         }
-        Err(e) => Err(format!("curl не запустился: {}", e)),
+        Err(e) => Err(HttpFail {
+            code: -1,
+            text: format!("curl не запустился: {}", e),
+        }),
+    }
+}
+
+/// Прописывает в начало /etc/resolv.conf запасные DNS-серверы (Яндекс.DNS 77.88.8.8
+/// и 77.88.8.1, Google 8.8.8.8), сохраняя прежние серверы после них.
+fn set_dns_fallback() -> bool {
+    const FALLBACK: [&str; 3] = ["77.88.8.8", "77.88.8.1", "8.8.8.8"];
+    let cur = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let mut lines: Vec<String> = FALLBACK
+        .iter()
+        .map(|ip| format!("nameserver {}", ip))
+        .collect();
+    for l in cur.lines() {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if FALLBACK.iter().any(|ip| t == format!("nameserver {}", ip)) {
+            continue;
+        }
+        lines.push(t.to_string());
+    }
+    let new = lines.join("\n") + "\n";
+    if new == cur {
+        return false;
+    }
+    if fs::write("/etc/resolv.conf", &new).is_ok() {
+        crate::klog(
+            "net: DNS шлюза не отвечает — в /etc/resolv.conf прописаны запасные DNS 77.88.8.8, 77.88.8.1, 8.8.8.8",
+        );
+        true
+    } else {
+        false
+    }
+}
+
+fn short_fail(t: &str) -> String {
+    let t = t.trim_start_matches("curl: ");
+    let s: String = t.chars().take(110).collect();
+    if s.len() < t.len() {
+        format!("{}…", s)
+    } else {
+        s
     }
 }
 
 /// Проверка связи: шлюз (ARP-запись в /proc/net/arp, ICMP не обязателен) и
 /// интернет (HTTP-запрос к каналу обновлений Lumen OS, запасной адрес — ya.ru).
+/// Если оба адреса не разрешаются, пробует запасные DNS и повторяет проверку.
 pub fn check_internet(gw: &str) -> (bool, String) {
     let mut s = String::new();
-    let mut any = false;
     let gw = gw.trim();
     if !gw.is_empty() {
-        let gw_ok = arp_has(gw);
-        let gw_ok = if gw_ok {
-            true
-        } else {
+        let gw_ok = arp_has(gw) || {
             let _ = ping_host(gw);
             arp_has(gw)
         };
@@ -380,7 +438,6 @@ pub fn check_internet(gw: &str) -> (bool, String) {
             gw,
             if gw_ok { "доступен" } else { "не отвечает" }
         ));
-        any = any || gw_ok;
     }
     let checks = [
         (
@@ -389,26 +446,66 @@ pub fn check_internet(gw: &str) -> (bool, String) {
         ),
         ("ya.ru", "https://ya.ru/"),
     ];
-    let mut net_ok = false;
-    let mut detail = String::from("нет ответа");
+    let mut dns_fail_all = true;
+    let mut last_err: Option<HttpFail> = None;
     for (host, url) in checks {
         match http_check(url) {
-            Ok(code) if (200..400).contains(&code) => {
-                net_ok = true;
-                detail = format!("HTTP {}, {}", code, host);
-                break;
+            Ok(code) => {
+                crate::klog(&format!("network check: {} -> HTTP {}", host, code));
+                if (200..400).contains(&code) {
+                    s.push_str(&format!("интернет — доступен (HTTP {}, {})", code, host));
+                    return (true, s);
+                }
+                dns_fail_all = false;
+                last_err = Some(HttpFail {
+                    code: 0,
+                    text: format!("HTTP {} от {}", code, host),
+                });
             }
-            Ok(code) => detail = format!("HTTP {} от {}", code, host),
-            Err(e) => detail = format!("{}: {}", host, e),
+            Err(e) => {
+                crate::klog(&format!("network check: {} -> ошибка: {}", host, e.text));
+                if !is_dns_fail(&e) {
+                    dns_fail_all = false;
+                }
+                last_err = Some(e);
+            }
         }
     }
-    if net_ok {
-        s.push_str(&format!("интернет — доступен ({})", detail));
-    } else {
-        s.push_str(&format!("интернет — не отвечает ({})", detail));
+    if dns_fail_all && set_dns_fallback() {
+        for (host, url) in &checks {
+            match http_check(url) {
+                Ok(code) => {
+                    crate::klog(&format!(
+                        "network check: {} -> HTTP {} (после смены DNS)",
+                        host, code
+                    ));
+                    if (200..400).contains(&code) {
+                        s.push_str(&format!(
+                            "интернет — доступен (HTTP {}, {}, запасной DNS)",
+                            code, host
+                        ));
+                        return (true, s);
+                    }
+                }
+                Err(e) => {
+                    crate::klog(&format!(
+                        "network check: {} -> ошибка: {} (после смены DNS)",
+                        host, e.text
+                    ));
+                }
+            }
+        }
     }
-    any = any || net_ok;
-    (any, s)
+    let detail = if dns_fail_all {
+        "DNS не отвечает: github.com и ya.ru не разрешаются — проверьте службу VMware NAT Service или DNS".to_string()
+    } else {
+        match last_err {
+            Some(e) if !e.text.is_empty() => format!("нет ответа: {}", short_fail(&e.text)),
+            _ => "нет ответа".to_string(),
+        }
+    };
+    s.push_str(&format!("интернет — не отвечает ({})", detail));
+    (false, s)
 }
 
 pub fn apply_static(name: &str, ip: &str, mask: &str, gw: &str, dns: &str) -> (bool, String) {
