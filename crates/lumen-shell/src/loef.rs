@@ -316,7 +316,7 @@ pub fn run(path: &str) -> Result<(), String> {
         .map_err(|e| format!("запись нагрузки {}: {}", exe_path, e))?;
     fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("права {}: {}", exe_path, e))?;
-    let status = Command::new(&exe_path)
+    let output = Command::new(&exe_path)
         .env("HOME", "/home/user")
         .env("USER", "user")
         .env("LOGNAME", "user")
@@ -326,12 +326,38 @@ pub fn run(path: &str) -> Result<(), String> {
         .env("LOEF_NAME", &info.name)
         .env("LOEF_VERSION", &info.version)
         .stdin(Stdio::null())
-        .status();
+        .output();
     let _ = fs::remove_dir_all(&dir);
-    match status {
-        Ok(st) => {
-            klog(&format!("loef: «{}» завершился: {}", info.name, st));
-            Ok(())
+    match output {
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            for line in stderr.lines().filter(|l| !l.trim().is_empty()).take(40) {
+                klog(&format!("loef[{}]: {}", info.name, line));
+            }
+            if o.status.success() {
+                klog(&format!("loef: «{}» завершился: {}", info.name, o.status));
+                Ok(())
+            } else {
+                // Программа не смогла нормально отработать (например, игра не
+                // открыла /dev/fb0 или упала): показываем причину пользователю.
+                let last = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_else(|| "программа ничего не вывела".to_string());
+                let code = o
+                    .status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "сигнал".to_string());
+                Err(format!(
+                    "«{}» завершилась с ошибкой (код {}): {}",
+                    info.name, code, last
+                ))
+            }
         }
         Err(e) => Err(format!("не удалось запустить {}: {}", exe_path, e)),
     }

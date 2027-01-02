@@ -95,7 +95,10 @@ fn main() {
         if let Some(path) = desktop.take_loef_pending() {
             match loef::run(&path) {
                 Ok(()) => klog(&format!("loef: приложение завершено: {}", path)),
-                Err(e) => klog(&format!("loef: ошибка запуска {}: {}", path, e)),
+                Err(e) => {
+                    klog(&format!("loef: ошибка запуска {}: {}", path, e));
+                    desktop.show_error(format!("Не удалось запустить .LOEF\n{}\n\n{}", path, e));
+                }
             }
             // Пока .LOEF-программа работала, в очередях evdev могли остаться её
             // события ввода: переоткрываем устройства и полностью перерисовываем стол.

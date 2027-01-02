@@ -148,6 +148,9 @@ pub struct Win {
     pub minimized: bool,
     /// Сохранённый размер до разворачивания (зелёная кнопка).
     pub saved: Option<Rect>,
+    /// Настоящий размер окна до сворачивания в док: после анимации `rect`
+    /// становится маленьким прямоугольником у дока, а вернуться окно должно сюда.
+    restore_rect: Option<Rect>,
     /// Текущая анимация окна (открытие, сворачивание, разворачивание).
     anim: Option<WinAnim>,
 }
@@ -230,6 +233,8 @@ pub struct Desktop {
     ctx_menu: Option<(i32, i32, Option<usize>)>,
     /// Отложенный запуск .LOEF-файла (выполняется в главном цикле оболочки).
     loef_pending: Option<String>,
+    /// Видимое сообщение об ошибке запуска (например, .LOEF) и время показа.
+    error_notice: Option<(String, Instant)>,
 }
 
 // ---------------------------------------------------------------- ярлыки ----
@@ -434,9 +439,15 @@ impl Desktop {
             shortcut_chooser: false,
             ctx_menu: None,
             loef_pending: None,
+            error_notice: None,
         };
         d.update_clock();
         d
+    }
+
+    /// Показывает заметное сообщение об ошибке на рабочем столе на 12 секунд.
+    pub fn show_error(&mut self, text: String) {
+        self.error_notice = Some((text, Instant::now()));
     }
 
     /// Забирает отложенный запрос на запуск .LOEF (если пользователь открыл его
@@ -622,16 +633,24 @@ impl Desktop {
         if let Some(pos) = self.win_index(id) {
             let mut w = self.windows.remove(pos);
             let was_min = w.minimized;
+            // Окно могло ещё лететь в док (анимация сворачивания не завершена):
+            // клик по иконке в доке должен отменить сворачивание и вернуть окно.
+            let hiding = w.anim.map(|a| a.hide).unwrap_or(false);
             w.minimized = false;
-            if was_min && w.anim.is_none() {
+            if was_min || hiding {
                 // восстановление из дока: окно плавно вырастает из точки у дока
-                let target = w.rect;
-                let from = Rect::new(
-                    target.x + target.w / 2 - 50,
-                    self.h - DOCK_H - 26,
-                    100,
-                    56,
-                );
+                // в сохранённый размер (а не в маленький прямоугольник у дока)
+                let target = w.restore_rect.take().unwrap_or(w.rect);
+                let from = if was_min {
+                    Rect::new(
+                        target.x + target.w / 2 - 50,
+                        self.h - DOCK_H - 26,
+                        100,
+                        56,
+                    )
+                } else {
+                    w.rect
+                };
                 w.rect = from;
                 w.anim = Some(WinAnim {
                     from,
@@ -671,7 +690,7 @@ impl Desktop {
             AppId::Installer => AppState::Installer(InstallerApp::new()),
             AppId::Wine => return,
         };
-        self.windows.push(Win { rect, state, id, minimized: false, saved: None, anim: None });
+        self.windows.push(Win { rect, state, id, minimized: false, saved: None, restore_rect: None, anim: None });
         let idx = self.windows.len() - 1;
         self.animate_open(idx, rect);
     }
@@ -701,6 +720,7 @@ impl Desktop {
             id: AppId::Wine,
             minimized: false,
             saved: None,
+            restore_rect: None,
             anim: None,
         });
         crate::klog(&format!("wine: окно открыто для {}", exe));
@@ -720,6 +740,7 @@ impl Desktop {
                         id: AppId::Compat,
                         minimized: false,
                         saved: None,
+                        restore_rect: None,
                         anim: None,
                     });
                     let idx = self.windows.len() - 1;
@@ -749,6 +770,7 @@ impl Desktop {
                     id: AppId::Compat,
                     minimized: false,
                     saved: None,
+                    restore_rect: None,
                     anim: None,
                 });
                 let idx = self.windows.len() - 1;
@@ -776,6 +798,7 @@ impl Desktop {
                     id: AppId::Browser,
                     minimized: false,
                     saved: None,
+                    restore_rect: None,
                     anim: None,
                 });
                 let idx = self.windows.len() - 1;
@@ -805,6 +828,7 @@ impl Desktop {
                 id: AppId::Notepad,
                 minimized: false,
                 saved: None,
+                restore_rect: None,
                 anim: None,
             });
             let idx = self.windows.len() - 1;
@@ -904,19 +928,35 @@ impl Desktop {
         if win_moving {
             active = true;
         }
+        // Сообщение об ошибке гаснет само через 12 секунд.
+        if let Some((_, t)) = &self.error_notice {
+            if t.elapsed().as_secs_f32() >= 12.0 {
+                self.error_notice = None;
+                active = true;
+            }
+        }
         active
     }
 
     /// Запускает анимацию сворачивания окна в точку дока (жёлтая кнопка).
     fn minimize_window(&mut self, idx: usize) {
+        let self_h = self.h;
         let Some(w) = self.windows.get_mut(idx) else { return };
-        if w.anim.is_some() {
+        // Уже сворачивается — повторный клик не нужен.
+        if w.anim.map(|a| a.hide).unwrap_or(false) {
             return;
         }
         let from = w.rect;
+        // Если окно ещё открывается/разворачивается, целью восстановления
+        // должен стать конечный размер текущей анимации, а не промежуточный кадр.
+        let restore = match w.anim {
+            Some(a) => a.to,
+            None => from,
+        };
+        w.restore_rect = Some(restore);
         let to = Rect::new(
-            from.x + from.w / 2 - 50,
-            self.h - DOCK_H - 26,
+            restore.x + restore.w / 2 - 50,
+            self_h - DOCK_H - 26,
             100,
             56,
         );
@@ -1789,6 +1829,7 @@ impl Desktop {
         if self.shortcut_chooser {
             self.draw_shortcut_chooser();
         }
+        self.draw_error_notice();
         // Копируем сцену без курсора в кэш, затем рисуем курсор поверх.
         self.scene.copy_from_slice(&self.canvas.px);
         let cx = self.cursor_dx.round() as i32;
@@ -1796,6 +1837,63 @@ impl Desktop {
         icons::caret(&mut self.canvas, cx, cy, 0xF4F7FF);
         self.cursor_drawn = Some((cx, cy));
         self.cursor_pending = false;
+    }
+
+    /// Заметное сообщение об ошибке (например, не удалось запустить .LOEF).
+    fn draw_error_notice(&mut self) {
+        let Some((text, _)) = self.error_notice.clone() else {
+            return;
+        };
+        let max_w = 720.min(self.w - 120).max(200);
+        let mut lines: Vec<String> = Vec::new();
+        for para in text.lines() {
+            let mut line = String::new();
+            for word in para.split_whitespace() {
+                let cand = if line.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{} {}", line, word)
+                };
+                if self.fonts.f15.text_width(&cand) <= max_w || line.is_empty() {
+                    line = cand;
+                } else {
+                    lines.push(std::mem::take(&mut line));
+                    line = word.to_string();
+                }
+            }
+            lines.push(line);
+        }
+        if lines.len() > 10 {
+            lines.truncate(10);
+            lines.push("…".to_string());
+        }
+        let lh = self.fonts.f15.line_height;
+        let title_h = self.fonts.f17b.line_height;
+        let w = max_w + 48;
+        let h = 18 + title_h + 10 + lines.len() as i32 * lh + 18;
+        let r = Rect::new((self.w - w) / 2, TOPBAR_H + 26, w, h);
+        self.canvas
+            .round_rect_a(Rect::new(r.x, r.y + 6, r.w, r.h), 18.0, 0x000000, 0.45);
+        self.canvas.round_rect_a(r, 16.0, 0x2A1418, 0.97);
+        self.canvas.round_rect_stroke(r, 16.0, 0xF05A52, 1.5);
+        self.fonts.f17b.draw(
+            &mut self.canvas,
+            r.x + 24,
+            r.y + 16,
+            "Ошибка запуска программы",
+            0xFF9AA2,
+        );
+        let ty = r.y + 18 + title_h + 10;
+        for (i, l) in lines.iter().enumerate() {
+            self.fonts.f15.draw_clip(
+                &mut self.canvas,
+                r.x + 24,
+                ty + i as i32 * lh,
+                l,
+                0xF4E6E8,
+                Some(r),
+            );
+        }
     }
 
     /// Прямоугольник, в котором сейчас нарисован курсор (с запасом под тень).
@@ -2277,18 +2375,20 @@ impl Desktop {
                     }
                 }
             }
-            // заголовок по центру
-            let tc = Rect::new(rect.x + 74, rect.y, rect.w - 148, TITLE_H);
-            let tshown = ui::fit_text(&self.fonts.f13b, &title, tc.w);
-            let tw = self.fonts.f13b.text_width(&tshown);
-            self.fonts.f13b.draw_clip(
-                &mut self.canvas,
-                tc.x + (tc.w - tw) / 2,
-                rect.y + (TITLE_H - self.fonts.f13b.line_height) / 2,
-                &tshown,
-                if active { TEXT } else { TEXT_DIM },
-                Some(tc),
-            );
+            // заголовок по центру (в узком окне во время анимации не рисуем)
+            if rect.w >= 200 {
+                let tc = Rect::new(rect.x + 74, rect.y, rect.w - 148, TITLE_H);
+                let tshown = ui::fit_text(&self.fonts.f13b, &title, tc.w);
+                let tw = self.fonts.f13b.text_width(&tshown);
+                self.fonts.f13b.draw_clip(
+                    &mut self.canvas,
+                    tc.x + (tc.w - tw) / 2,
+                    rect.y + (TITLE_H - self.fonts.f13b.line_height) / 2,
+                    &tshown,
+                    if active { TEXT } else { TEXT_DIM },
+                    Some(tc),
+                );
+            }
 
             // содержимое
             let body = Rect::new(rect.x + 1, rect.y + TITLE_H, rect.w - 2, rect.h - TITLE_H - 1);

@@ -232,21 +232,59 @@ impl Dom {
         self.ser_node(idx, out);
     }
 
+    fn ser_attrs(&self, n: &Node, out: &mut String, skip: &[&str]) {
+        for (k, v) in &n.attrs {
+            if skip.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+                continue;
+            }
+            // обработчики событий не нужны рендереру и не должны попадать в HTML
+            if k.len() > 2 && k[..2].eq_ignore_ascii_case("on") {
+                continue;
+            }
+            out.push(' ');
+            out.push_str(k);
+            out.push_str("=\"");
+            out.push_str(&escape_html(v));
+            out.push('"');
+        }
+    }
+
     fn ser_node(&self, idx: usize, out: &mut String) {
         let Some(n) = self.nodes.get(idx) else { return };
         match n.tag.as_str() {
             "#text" => out.push_str(&escape_html(&n.text)),
-            "script" | "style" | "noscript" | "head" | "meta" | "link" | "template" | "iframe" | "svg" | "object" | "embed" => {}
-            "html" => self.ser_children(idx, out),
+            "script" | "noscript" | "meta" | "link" | "template" | "iframe" | "svg" | "object" | "embed" | "title" => {}
+            "style" => {
+                // CSS-стили сохраняем: браузер разбирает их при вёрстке.
+                out.push_str("<style>");
+                for c in &n.children {
+                    if let Some(t) = self.nodes.get(*c) {
+                        if t.tag == "#text" {
+                            out.push_str(&t.text);
+                        }
+                    }
+                }
+                out.push_str("</style>");
+            }
+            "html" | "head" => self.ser_children(idx, out),
             "canvas" => {
                 let id = n.attr("id").unwrap_or("");
                 let w = n.attr("width").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(300);
                 let h = n.attr("height").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(150);
-                out.push_str(&format!("<canvas id=\"{}\" width=\"{}\" height=\"{}\"></canvas>", escape_html(id), w, h));
+                out.push_str(&format!(
+                    "<canvas id=\"{}\" width=\"{}\" height=\"{}\"",
+                    escape_html(id),
+                    w,
+                    h
+                ));
+                self.ser_attrs(n, out, &["id", "width", "height"]);
+                out.push_str("></canvas>");
             }
             "button" => {
                 let text = self.text_content(idx).split_whitespace().collect::<Vec<_>>().join(" ");
-                out.push_str(&format!("<a href=\"js:{}\">[ {} ]</a>", idx, escape_html(&text)));
+                out.push_str(&format!("<a href=\"js:{}\"", idx));
+                self.ser_attrs(n, out, &[]);
+                out.push_str(&format!(">[ {} ]</a>", escape_html(&text)));
             }
             "input" => {
                 let typ = n.attr("type").unwrap_or("text").to_lowercase();
@@ -279,19 +317,23 @@ impl Dom {
                 } else {
                     raw.to_string()
                 };
-                out.push_str(&format!("<a href=\"{}\">", escape_html(&eff)));
+                out.push_str(&format!("<a href=\"{}\"", escape_html(&eff)));
+                self.ser_attrs(n, out, &["href"]);
+                out.push('>');
                 self.ser_children(idx, out);
                 out.push_str("</a>");
             }
             "br" => out.push_str("<br>"),
             "hr" => out.push_str("<hr>"),
             "img" => {
-                let alt = n.attr("alt").unwrap_or("[изображение]");
-                out.push_str(&escape_html(alt));
+                out.push_str("<img");
+                self.ser_attrs(n, out, &[]);
+                out.push('>');
             }
             tag => {
                 out.push('<');
                 out.push_str(tag);
+                self.ser_attrs(n, out, &[]);
                 out.push('>');
                 self.ser_children(idx, out);
                 out.push_str("</");
