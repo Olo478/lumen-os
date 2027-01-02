@@ -31,6 +31,8 @@ pub enum FilesAction {
     InstallDeb(String),
     /// Показать сведения о .exe (центр совместимости).
     InspectExe(String),
+    /// Запустить .LOEF (Lumen OS Executable File).
+    OpenLoef(String),
 }
 
 #[derive(Clone)]
@@ -148,6 +150,7 @@ fn kind_for(path: &Path, is_dir: bool) -> String {
         "html" | "htm" => "HTML".into(),
         "deb" => "Пакет .deb".into(),
         "exe" => "EXE".into(),
+        "loef" => "Lumen OS Executable (.LOEF)".into(),
         "json" => "JSON".into(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => "Изображение".into(),
         "pdf" => "PDF".into(),
@@ -541,6 +544,9 @@ impl FilesApp {
         } else if ext == "exe" {
             self.notice = format!("Анализ «{}»…", e.name);
             FilesAction::InspectExe(p)
+        } else if ext == "loef" {
+            self.notice = format!("Запуск «{}»…", e.name);
+            FilesAction::OpenLoef(p)
         } else if ext == "html" || ext == "htm" {
             self.notice.clear();
             FilesAction::OpenHtml(p)

@@ -1,0 +1,11 @@
+[package]
+name = "lumen3d"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "lumen3d"
+path = "src/main.rs"
+
+[dependencies]
+lumen-ui = { path = "../lumen-ui" }

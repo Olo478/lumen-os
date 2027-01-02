@@ -280,6 +280,7 @@ pub fn apply_dhcp(name: &str) -> (bool, String) {
 }
 
 /// Проверка ICMP-доступности адреса через busybox ping (1 пакет, ожидание 2 с).
+/// Используется как вспомогательный шаг, чтобы ядро выполнило ARP-запрос шлюза.
 pub fn ping_host(host: &str) -> bool {
     let host = host.trim();
     if host.is_empty() {
@@ -288,25 +289,125 @@ pub fn ping_host(host: &str) -> bool {
     run(&["ping", "-c", "1", "-W", "2", host]).0
 }
 
-/// Проверка связи: шлюз (если задан) и внешний адрес 1.1.1.1.
+/// Есть ли в ARP-таблице запись для IPv4-адреса (L2-доступность шлюза).
+fn arp_has(ip: &str) -> bool {
+    if let Ok(s) = fs::read_to_string("/proc/net/arp") {
+        for line in s.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 4
+                && cols[0] == ip
+                && cols[2] != "0x0"
+                && cols[3] != "00:00:00:00:00:00"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// HTTP(S)-проверка: curl запрашивает URL и возвращает HTTP-код ответа.
+/// При ошибке TLS/сертификата (сбиты часы) синхронизирует время и повторяет запрос.
+fn http_check(url: &str) -> Result<u16, String> {
+    let agent = "LumenOS-netcheck/1.0";
+    let run_curl = || {
+        Command::new("/usr/bin/curl")
+            .args([
+                "-sS",
+                "-L",
+                "--max-time",
+                "8",
+                "--connect-timeout",
+                "4",
+                "--proto",
+                "=http,https",
+                "-A",
+                agent,
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                url,
+            ])
+            .env("PATH", PATH_ENV)
+            .env("HOME", "/home/user")
+            .output()
+    };
+    let mut out = run_curl();
+    if let Ok(o) = &out {
+        if !o.status.success() && matches!(o.status.code(), Some(35) | Some(60)) {
+            if crate::timesync::sync(true, Some(url)) {
+                out = run_curl();
+            }
+        }
+    }
+    match out {
+        Ok(o) => {
+            let code_txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let code: u16 = code_txt.parse().unwrap_or(0);
+            if code > 0 {
+                Ok(code)
+            } else {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let rc = o.status.code().unwrap_or(-1);
+                Err(if err.is_empty() {
+                    format!("curl: код выхода {}", rc)
+                } else {
+                    err.lines().next().unwrap_or("").to_string()
+                })
+            }
+        }
+        Err(e) => Err(format!("curl не запустился: {}", e)),
+    }
+}
+
+/// Проверка связи: шлюз (ARP-запись в /proc/net/arp, ICMP не обязателен) и
+/// интернет (HTTP-запрос к каналу обновлений Lumen OS, запасной адрес — ya.ru).
 pub fn check_internet(gw: &str) -> (bool, String) {
     let mut s = String::new();
     let mut any = false;
-    if !gw.trim().is_empty() {
-        let ok = ping_host(gw);
+    let gw = gw.trim();
+    if !gw.is_empty() {
+        let gw_ok = arp_has(gw);
+        let gw_ok = if gw_ok {
+            true
+        } else {
+            let _ = ping_host(gw);
+            arp_has(gw)
+        };
         s.push_str(&format!(
             "шлюз {} — {}; ",
-            gw.trim(),
-            if ok { "доступен" } else { "не отвечает" }
+            gw,
+            if gw_ok { "доступен" } else { "не отвечает" }
         ));
-        any = any || ok;
+        any = any || gw_ok;
     }
-    let ok = ping_host("1.1.1.1");
-    s.push_str(&format!(
-        "интернет 1.1.1.1 — {}",
-        if ok { "доступен" } else { "не отвечает" }
-    ));
-    any = any || ok;
+    let checks = [
+        (
+            "github.com",
+            "https://github.com/Olo478/lumen-os/releases/latest/download/lumen-update.txt",
+        ),
+        ("ya.ru", "https://ya.ru/"),
+    ];
+    let mut net_ok = false;
+    let mut detail = String::from("нет ответа");
+    for (host, url) in checks {
+        match http_check(url) {
+            Ok(code) if (200..400).contains(&code) => {
+                net_ok = true;
+                detail = format!("HTTP {}, {}", code, host);
+                break;
+            }
+            Ok(code) => detail = format!("HTTP {} от {}", code, host),
+            Err(e) => detail = format!("{}: {}", host, e),
+        }
+    }
+    if net_ok {
+        s.push_str(&format!("интернет — доступен ({})", detail));
+    } else {
+        s.push_str(&format!("интернет — не отвечает ({})", detail));
+    }
+    any = any || net_ok;
     (any, s)
 }
 

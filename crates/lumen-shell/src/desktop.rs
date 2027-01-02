@@ -228,6 +228,8 @@ pub struct Desktop {
     shortcut_chooser: bool,
     /// Контекстное меню рабочего стола: (x, y, индекс ярлыка под курсором).
     ctx_menu: Option<(i32, i32, Option<usize>)>,
+    /// Отложенный запуск .LOEF-файла (выполняется в главном цикле оболочки).
+    loef_pending: Option<String>,
 }
 
 // ---------------------------------------------------------------- ярлыки ----
@@ -431,9 +433,16 @@ impl Desktop {
             shortcut_sel: None,
             shortcut_chooser: false,
             ctx_menu: None,
+            loef_pending: None,
         };
         d.update_clock();
         d
+    }
+
+    /// Забирает отложенный запрос на запуск .LOEF (если пользователь открыл его
+    /// двойным кликом в «Файлах» или по ярлыку рабочего стола).
+    pub fn take_loef_pending(&mut self) -> Option<String> {
+        self.loef_pending.take()
     }
 
     pub fn update_clock(&mut self) {
@@ -1135,6 +1144,7 @@ impl Desktop {
             alt: self.alt,
         };
         let mut open_text: Option<String> = None;
+        let mut loef_req: Option<String> = None;
         let mut wine_req: Option<String> = None;
         let mut wallpaper_req: Option<usize> = None;
         let mut reboot_req = false;
@@ -1142,11 +1152,11 @@ impl Desktop {
         if let Some(win) = top_idx.map(|i| &mut self.windows[i]) {
             let body = Self::body_rect(win.rect);
             match &mut win.state {
-                AppState::Files(a) => {
-                    if let FilesAction::OpenText(p) = a.on_key(&ev, body) {
-                        open_text = Some(p);
-                    }
-                }
+                AppState::Files(a) => match a.on_key(&ev, body) {
+                    FilesAction::OpenText(p) => open_text = Some(p),
+                    FilesAction::OpenLoef(p) => loef_req = Some(p),
+                    _ => {}
+                },
                 AppState::Notepad(a) => a.on_key(&ev, body, &self.fonts),
                 AppState::Minecraft(a) => a.on_key(&ev, body, &self.fonts),
                 AppState::Browser(a) => a.on_key(&ev, body),
@@ -1197,6 +1207,9 @@ impl Desktop {
         }
         if let Some(p) = open_text {
             self.open_notepad_with(&p);
+        }
+        if let Some(p) = loef_req {
+            self.loef_pending = Some(p);
         }
         if let Some(p) = wine_req {
             self.open_wine_with(&p);
@@ -1575,6 +1588,10 @@ impl Desktop {
                     FilesAction::OpenHtml(p) => self.open_browser_with(&p),
                     FilesAction::InstallDeb(p) => self.install_deb_with(&p),
                     FilesAction::InspectExe(p) => self.inspect_exe_with(&p),
+                    FilesAction::OpenLoef(p) => {
+                        crate::klog(&format!("loef: выбран файл {}", p));
+                        self.loef_pending = Some(p);
+                    }
                     FilesAction::None => {}
                 }
             }
@@ -1886,6 +1903,10 @@ impl Desktop {
             "html" | "htm" => self.open_browser_with(path),
             "deb" => self.install_deb_with(path),
             "exe" => self.open_wine_with(path),
+            "loef" => {
+                crate::klog(&format!("loef: выбран файл {}", path));
+                self.loef_pending = Some(path.to_string());
+            }
             _ => self.open_notepad_with(path),
         }
     }

@@ -6,6 +6,7 @@ mod desktop;
 mod fonts;
 mod icons;
 mod keys;
+mod loef;
 mod theme;
 mod timesync;
 mod ui;
@@ -88,6 +89,22 @@ fn main() {
             if desktop.handle_event(ev) {
                 dirty = true;
             }
+        }
+        // Запуск .LOEF (Lumen OS Executable File): программа работает напрямую
+        // с /dev/fb0, пока оболочка ждёт её завершения.
+        if let Some(path) = desktop.take_loef_pending() {
+            match loef::run(&path) {
+                Ok(()) => klog(&format!("loef: приложение завершено: {}", path)),
+                Err(e) => klog(&format!("loef: ошибка запуска {}: {}", path, e)),
+            }
+            // Пока .LOEF-программа работала, в очередях evdev могли остаться её
+            // события ввода: переоткрываем устройства и полностью перерисовываем стол.
+            input = Input::open();
+            desktop.draw();
+            fb.present(&desktop.canvas.px);
+            prev.copy_from_slice(&desktop.canvas.px);
+            last_draw = Instant::now();
+            pending_dirty = false;
         }
         if desktop.poll_apps() {
             dirty = true;

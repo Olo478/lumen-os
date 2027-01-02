@@ -761,6 +761,19 @@ exec switch_root /newroot /init
     rf.add_dir("usr/lumen/deb", 0o755)
     rf.add_dir("usr/lumen/cap", 0o1777)
     rf.entries["usr/lumen/cap"]["mode"] = 0o1777
+    # --- Lumen 3D: 3D-игра в формате .LOEF (Lumen OS Executable File) ---
+    loef_path = os.path.join(ROOT, "assets", "games", "lumen3d.LOEF")
+    if os.path.exists(loef_path):
+        with open(loef_path, "rb") as lf:
+            rf.add_file("home/user/Desktop/Lumen3D.LOEF", lf.read(), 0o644)
+        rf.add_text(
+            "home/user/Desktop/Lumen3D.shortcut",
+            "name=Lumen 3D\ntarget=file:/home/user/Desktop/Lumen3D.LOEF\n",
+            0o644,
+        )
+        print("  rootfs: Lumen3D.LOEF добавлен (формат .LOEF)")
+    else:
+        print("  rootfs: ВНИМАНИЕ: assets/games/lumen3d.LOEF не найден")
 
     return rf
 

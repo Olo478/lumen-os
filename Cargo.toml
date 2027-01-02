@@ -4,4 +4,5 @@ members = [
   "crates/lumen-ui",
   "crates/lumen-init",
   "crates/lumen-shell",
+  "crates/lumen3d",
 ]
